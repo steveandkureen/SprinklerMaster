@@ -1,7 +1,5 @@
 #include "lcd.h"
 #include "pico/cyw43_arch.h"
-#include "pico/flash.h"
-#include "pico/multicore.h"
 #include "pico/stdlib.h"
 #include "hardware/watchdog.h"
 #include "src/config_flash.h"
@@ -15,18 +13,33 @@
 #include <pico/types.h>
 #include <stdio.h>
 
-// Core 0 polling intervals (in milliseconds)
+// ---------------------------------------------------------------------------
+// Single-core super loop.
+//
+// Everything (WiFi/lwIP, web server, scheduler, sensors, LCD, flash writes)
+// runs on core 0. This avoids the cross-core problems the dual-core version
+// had:
+//   * The CYW43 driver and lwIP were initialised on core 0 but polled from
+//     core 1. The WiFi chip's host-wake GPIO interrupt is per-core, so after
+//     the first interrupt it was re-armed on the wrong core and WiFi fell
+//     back to slow timer polling.
+//   * Both cores fed the single hardware watchdog, so if either core hung
+//     (lwIP assert/panic, stuck I2C transfer, WiFi driver wedge) the other
+//     kept the watchdog happy and the unit stayed half-dead until someone
+//     power-cycled it. Now there is exactly one place that feeds it.
+//   * Flash writes from web requests had to lock out the other core.
+// ---------------------------------------------------------------------------
+
+// Polling intervals (in milliseconds)
 #define SENSOR_POLL_INTERVAL_MS    3000
 #define SCHEDULER_POLL_INTERVAL_MS 5000
 #define LCD_POLL_INTERVAL_MS       1000
 #define ZONE_CHECK_INTERVAL_MS     1000
 #define MEMORY_LOG_INTERVAL_MS     60000
-
-// Core 1 polling intervals (in milliseconds)
 #define LED_POLL_INTERVAL_MS       1000
-#define WIFI_CHECK_INTERVAL_MS     30000
+#define WATCHDOG_ARM_DELAY_MS      60000
 
-// Shared command queue instance (Core 1 writes, Core 0 reads)
+// Shared command queue instance (web handlers write, main loop reads)
 net_cmd_queue_t g_cmd_queue = {0};
 
 // Polling function for sensor reads
@@ -36,8 +49,8 @@ static void sensor_poll(void) {
     }
 }
 
-// Process commands from Core 1 via shared command queue
-static void process_core1_commands(void) {
+// Process commands queued by the web (CGI) handlers
+static void process_web_commands(void) {
     uint32_t cmd;
     while (net_cmd_pop(&cmd)) {
         uint32_t cmd_type = cmd & NET_CMD_MASK;
@@ -71,60 +84,13 @@ static void process_core1_commands(void) {
     }
 }
 
-// Core 1 entry point: network polling loop
-static void core1_entry(void) {
-    printf("Core 1: Starting network loop\n");
-
-    bool led_state = false;
-    uint32_t last_led_ms = 0;
-    uint32_t last_wifi_ms = 0;
-
-    while (true) {
-        uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-
-        // Poll WiFi/lwIP stack frequently (~1ms)
-        cyw43_arch_poll();
-
-        // LED blink (1 second)
-        if ((now_ms - last_led_ms) >= LED_POLL_INTERVAL_MS) {
-            last_led_ms = now_ms;
-            led_state = !led_state;
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_state);
-        }
-
-        // WiFi connection check (30 seconds) — skip in AP mode
-        if (!network_is_ap_mode() && (now_ms - last_wifi_ms) >= WIFI_CHECK_INTERVAL_MS) {
-            last_wifi_ms = now_ms;
-            network_check_wifi();
-        }
-
-        // Check for pending reboot request from web UI
-        if (network_reboot_pending()) {
-            printf("Core 1: Reboot requested, triggering watchdog reset\n");
-            watchdog_enable(100, 1);
-            while (1) tight_loop_contents();
-        }
-
-        // Feed watchdog from Core 1 as well
-        watchdog_update();
-
-        // Small delay to prevent tight spinning
-        sleep_ms(1);
-    }
-}
-
 int main() {
     stdio_init_all();
 
     // Wait for USB serial to connect (so we can see boot messages)
     sleep_ms(2000);
 
-    printf("\n=== SprinklerMaster Starting (Dual Core) ===\n");
-
-    // Initialize multi-core flash safety (needed for dual-core flash writes)
-    if (flash_safe_execute_core_init()) {
-        printf("Warning: Multi-core flash init returned non-zero\n");
-    }
+    printf("\n=== SprinklerMaster Starting (Single Core) ===\n");
 
     // Initialize configuration from flash storage
     config_init();
@@ -135,11 +101,11 @@ int main() {
     // Initialize fault tolerance (watchdog, reset detection)
     fault_tolerance_init();
 
-    // Initialize LCD
+    // Initialize LCD (optional - detected automatically)
     lcd_init();
     lcd_display_init();
 
-    // Initialize DHT22 sensor
+    // Initialize DHT sensor
     dht_init();
 
     // Initialize DS3231 RTC (sets system clock from battery-backed RTC)
@@ -156,43 +122,37 @@ int main() {
         lcd_display_set_status("Network Failed");
     }
 
-    // Save boot stats now that flash operations are safe
+    // Save boot stats
     fault_tolerance_save_boot_stats();
 
     // Initialize scheduler
     scheduler_init();
 
-    // Wait for system to stabilize before enabling watchdog
-    printf("Waiting 60s for system to stabilize before enabling watchdog...\n");
-    uint32_t stabilize_start = to_ms_since_boot(get_absolute_time());
-    while ((to_ms_since_boot(get_absolute_time()) - stabilize_start) < 60000) {
-        cyw43_arch_poll();
-        watchdog_update();  // Keep feeding during stabilization
-        sleep_ms(100);
-    }
+    printf("Main loop starting (watchdog arms in %d s)\n", WATCHDOG_ARM_DELAY_MS / 1000);
 
-    // Enable watchdog now that startup is complete
-    fault_tolerance_enable_watchdog();
+    uint32_t loop_start_ms = to_ms_since_boot(get_absolute_time());
+    bool watchdog_armed = false;
 
-    // Launch Core 1 for network polling
-    printf("Launching Core 1 for network...\n");
-    multicore_launch_core1(core1_entry);
-
-    printf("Core 0: Starting main loop\n");
-
-    // Timing variables for Core 0 polling
+    // Timing variables
     uint32_t last_sensor_ms = 0;
     uint32_t last_scheduler_ms = 0;
     uint32_t last_lcd_ms = 0;
     uint32_t last_zone_ms = 0;
     uint32_t last_memory_ms = 0;
+    uint32_t last_led_ms = 0;
+    bool led_state = false;
 
-    // Core 0 super loop: scheduler, sensors, LCD, zone safety
     while (true) {
+        // Service WiFi chip + lwIP (HTTP, DHCP, NTP, mDNS)
+        cyw43_arch_poll();
+
         uint32_t now_ms = to_ms_since_boot(get_absolute_time());
 
-        // Process any commands from Core 1
-        process_core1_commands();
+        // Handle commands queued by web handlers
+        process_web_commands();
+
+        // WiFi health / non-blocking reconnect state machine
+        network_poll();
 
         // Sensor read (3 seconds)
         if ((now_ms - last_sensor_ms) >= SENSOR_POLL_INTERVAL_MS) {
@@ -200,13 +160,15 @@ int main() {
             sensor_poll();
         }
 
-        // Scheduler check (5 seconds) — skip in AP mode (no WiFi for NTP)
-        if (!network_is_ap_mode() && (now_ms - last_scheduler_ms) >= SCHEDULER_POLL_INTERVAL_MS) {
+        // Scheduler check (5 seconds). The scheduler itself refuses to run
+        // schedules until the clock is valid (from the DS3231 or NTP), so it
+        // is safe to run even in AP fallback mode.
+        if ((now_ms - last_scheduler_ms) >= SCHEDULER_POLL_INTERVAL_MS) {
             last_scheduler_ms = now_ms;
             scheduler_poll();
         }
 
-        // LCD display update (1 second)
+        // LCD display update (1 second) - no-op if no LCD is attached
         if ((now_ms - last_lcd_ms) >= LCD_POLL_INTERVAL_MS) {
             last_lcd_ms = now_ms;
             lcd_display_poll();
@@ -224,13 +186,36 @@ int main() {
             fault_tolerance_log_memory_stats();
         }
 
-        // Feed watchdog from Core 0
+        // Heartbeat LED (1 second)
+        if ((now_ms - last_led_ms) >= LED_POLL_INTERVAL_MS) {
+            last_led_ms = now_ms;
+            led_state = !led_state;
+            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_state);
+        }
+
+        // Reboot requested (web UI, or network self-heal)
+        if (network_reboot_pending()) {
+            printf("Reboot requested, turning zones off and resetting\n");
+            zones_all_off();
+            fault_tolerance_mark_intentional_reboot();
+            watchdog_enable(100, 1);
+            while (1) tight_loop_contents();
+        }
+
+        // Arm the watchdog once the system has been running for a while
+        if (!watchdog_armed &&
+            (now_ms - loop_start_ms) >= WATCHDOG_ARM_DELAY_MS) {
+            fault_tolerance_enable_watchdog();
+            watchdog_armed = true;
+        }
+
+        // The ONLY place the watchdog is fed. If anything above hangs, the
+        // board resets itself within WATCHDOG_TIMEOUT_MS.
         watchdog_update();
 
-        // Small delay to prevent tight spinning
-        sleep_ms(1);
+        // Sleep until the WiFi chip has work for us, or 1ms, whichever is first
+        cyw43_arch_wait_for_work_until(make_timeout_time_ms(1));
     }
 
-    // Should never reach here
     return 0;
 }

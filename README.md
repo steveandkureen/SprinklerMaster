@@ -1,6 +1,6 @@
 # SprinklerMaster
 
-A bare-metal 8-zone sprinkler controller running on the Raspberry Pi Pico 2W, using dual-core cooperative super loops instead of an RTOS.
+A bare-metal 8-zone sprinkler controller running on the Raspberry Pi Pico 2W, using a single cooperative super loop instead of an RTOS.
 
 ---
 
@@ -34,42 +34,62 @@ The result: no mutexes, no deadlocks, no priority inversions, no starvation. Bot
 
 ---
 
+### Phase 4: Back to One Core
+
+The dual-core version needed a manual reboot every week or two. The causes turned out to be cross-core problems that only showed up over long run times:
+
+- **The watchdog could never fire.** The RP2350 has a single hardware watchdog, and *both* cores fed it. If either core hung (an lwIP assert, a stuck I2C transfer, a wedged WiFi driver), the other core kept feeding it and the unit stayed half-alive indefinitely.
+- **The WiFi driver ran on the wrong core.** `cyw43_arch_init()` ran on core 0 but `cyw43_arch_poll()` ran on core 1. The CYW43 host-wake GPIO interrupt is per-core, so after the first interrupt it was re-armed on core 1, where no handler is installed, and WiFi fell back to slow timer-driven polling.
+- **No retry after a failed WiFi join at boot.** If the router was still booting after a power cut, the unit fell into AP setup mode permanently and the scheduler was disabled in AP mode.
+
+The DHT11 read that motivated the dual-core split now takes about 23 ms (18 ms start pulse plus about 5 ms with interrupts off), not seconds, so a single loop handles it easily. All work now runs on core 0, WiFi reconnection is non-blocking, and the main loop is the only place that feeds the watchdog.
+
+---
+
 ## Architecture Overview
 
 ```
-Core 0 (Physical World)              Core 1 (Network World)
-+---------------------------------+  +---------------------------------+
-| Scheduler        (every 5s)    |  | cyw43_arch_poll()  (every ~1ms) |
-| DHT11 sensor     (every 3s)    |  | lwIP / HTTP server              |
-| LCD display      (every 1s)    |  | WiFi reconnect     (every 30s) |
-| Zone safety      (every 1s)    |  | LED heartbeat      (every 1s)  |
-| Watchdog feed                  |  | Watchdog feed                  |
-| Memory stats     (every 60s)   |  |                                 |
-+---------------------------------+  +---------------------------------+
-         ^                                      |
-         |         SPSC Ring Buffer             |
-         +--------------------------------------+
-              (zone on/off, config reload,
-               program run)
-
-         Flash writes: multicore_lockout
-         halts Core 1 via hardware FIFO IRQ
+Core 0 (single super loop)
++--------------------------------------------+
+| cyw43_arch_poll()  lwIP/HTTP  (every ~1ms) |
+| Web command queue drain       (every loop) |
+| WiFi health / async reconnect (every 30s)  |
+| DHT11 sensor                  (every 3s)   |
+| Scheduler                     (every 5s)   |
+| LCD display (if detected)     (every 1s)   |
+| Zone safety                   (every 1s)   |
+| LED heartbeat                 (every 1s)   |
+| Watchdog feed (only feeder)   (every loop) |
++--------------------------------------------+
+Core 1: unused
 ```
 
 ### Polling Intervals
 
-| Subsystem | Interval | Core |
-|-----------|----------|------|
-| cyw43 (WiFi driver) | ~1 ms | 1 |
-| LCD display | 1 s | 0 |
-| Zone safety timeout check | 1 s | 0 |
-| LED heartbeat | 1 s | 1 |
-| DHT11 temperature/humidity | 3 s | 0 |
-| Scheduler evaluation | 5 s | 0 |
-| WiFi connection check | 30 s | 1 |
-| Memory statistics | 60 s | 0 |
+| Subsystem | Interval |
+|-----------|----------|
+| cyw43 (WiFi driver) / lwIP | ~1 ms |
+| LCD display (skipped if no LCD detected) | 1 s |
+| Zone safety timeout check | 1 s |
+| LED heartbeat | 1 s |
+| DHT11 temperature/humidity | 3 s |
+| Scheduler evaluation | 5 s |
+| WiFi connection check | 30 s |
+| Memory statistics | 60 s |
 
-### Inter-Core Communication
+### Self-Healing
+
+| Condition | Action |
+|-----------|--------|
+| Main loop stalls > 8 s | Hardware watchdog reset, zones forced off on boot |
+| WiFi down > 15 min (and no zone running) | Clean reboot to fully reset the WiFi chip |
+| Saved WiFi unreachable at boot (AP fallback) | Reboot and retry after 10 min, unless new credentials were entered |
+| I2C transfer stuck (LCD / DS3231) | Per-transfer timeout, LCD disabled if bus wedges |
+| DHT reading older than 10 min | Ignored for freeze protection |
+
+Planned reboots (web UI, self-heal) are tagged in a watchdog scratch register so they are not counted as watchdog resets in the boot statistics.
+
+### Web Command Queue
 
 The SPSC ring buffer (`g_cmd_queue`) holds 8 command slots. Each command is a packed 32-bit word:
 
@@ -88,17 +108,11 @@ Commands:
 | `NET_CMD_ZONE_OFF` | `0x03` | Turn off the active zone |
 | `NET_CMD_PROGRAM_RUN` | `0x04` | Start executing a program |
 
-Core 1 (HTTP/CGI handlers) is the sole producer. Core 0 is the sole consumer. No locks required.
+CGI handlers (running inside lwIP callbacks) are the producer; the main loop is the consumer, so zone and scheduler changes never happen from inside the network stack.
 
 ### Flash Safety
 
-Writing to flash on the RP2350 requires that no code executes from flash during the erase/program cycle. The sequence:
-
-1. `multicore_lockout_start_timeout_us(1000000)` -- halts Core 1 via the hardware FIFO IRQ (1-second timeout)
-2. `save_and_disable_interrupts()` -- disables all interrupts on Core 0
-3. `flash_range_erase()` + `flash_range_program()` -- erases and writes the 4 KB config sector
-4. `restore_interrupts()` -- re-enables interrupts
-5. `multicore_lockout_end_blocking()` -- releases Core 1
+Writing to flash on the RP2350 requires that no code executes from flash during the erase/program cycle. `config_save()` uses the SDK's `flash_safe_execute()`, which disables interrupts for the erase and program of the 4 KB config sector. With only one core running, no lockout of the other core is needed.
 
 The watchdog is fed immediately before the flash operation to prevent a reset during the write window.
 
@@ -142,7 +156,7 @@ Timezone is configured as a POSIX TZ string (e.g., `MST7MDT,M3.2.0,M11.1.0`), su
 
 ### WiFi
 
-The system operates in station mode using saved credentials. If it cannot connect (no saved credentials or the network is unreachable), it falls back to AP mode. In station mode, connectivity is checked every 30 seconds with automatic reconnection on failure.
+The system operates in station mode using saved credentials. If it cannot connect (no saved credentials or the network is unreachable), it falls back to AP mode. In station mode, connectivity (link up with an IP address) is checked every 30 seconds with non-blocking automatic reconnection on failure. If WiFi stays down for 15 minutes the controller reboots itself (never while a zone is running). If the saved network was unreachable at boot, the AP fallback reboots and retries the saved network every 10 minutes. Schedules keep running from the DS3231 clock while WiFi is down.
 
 ### AP Setup Mode
 
@@ -150,7 +164,7 @@ When no WiFi credentials are saved or the configured network is unavailable, the
 
 ### HTTP Server
 
-The web interface is served by lwIP's httpd running on Core 1. Dynamic content is injected through 42 SSI (Server Side Include) tags that populate HTML templates with live data -- sensor readings, zone states, schedules, programs, history, and system status. API endpoints use CGI handlers that accept URL query parameters, write to flash when needed, and push reload commands to Core 0 through the SPSC queue.
+The web interface is served by lwIP's httpd from the main loop. Dynamic content is injected through 42 SSI (Server Side Include) tags that populate HTML templates with live data -- sensor readings, zone states, schedules, programs, history, and system status. API endpoints use CGI handlers that accept URL query parameters, write to flash when needed, and push reload commands to the main loop through the command queue.
 
 SSI templates return `.shtml` pages for the UI and `.json` responses for API consumers.
 
@@ -168,7 +182,7 @@ The device serves a complete single-device web application with the following pa
 
 ### LCD Display
 
-A 16x2 I2C LCD (PCF8574 backpack at address `0x27`) provides at-a-glance status. Line 0 shows the device IP address (or "AP Mode" / "No WiFi"). Line 1 rotates between the next scheduled run time and the currently active zone with remaining duration.
+An optional 16x2 I2C LCD (PCF8574 backpack at address `0x27`) provides at-a-glance status. It is detected at boot; if absent, all LCD work is skipped. Line 0 shows the device IP address (or "AP Mode" / "No WiFi"). Line 1 rotates between the next scheduled run time and the currently active zone with remaining duration.
 
 ### Watering History
 
@@ -176,7 +190,7 @@ A 50-event circular buffer records every watering action with the zone number, t
 
 ### Fault Tolerance
 
-An 8-second watchdog timer runs on both cores independently. It is enabled after a 60-second stabilization window following boot to allow WiFi connection and NTP sync to complete without false triggers. The system detects watchdog-caused resets and maintains a persistent count of total boots and watchdog resets in flash. Zone safety timeouts provide a hardware-independent backstop: if any zone has been on for more than 4 hours, it is forcibly shut off regardless of software state.
+An 8-second hardware watchdog is fed from exactly one place, the end of the main loop, so a hang anywhere resets the board. It is enabled after a 60-second stabilization window following boot to allow WiFi connection and NTP sync to complete without false triggers. The system detects watchdog-caused resets and maintains a persistent count of total boots and watchdog resets in flash. Zone safety timeouts provide a hardware-independent backstop: if any zone has been on for more than 4 hours, it is forcibly shut off regardless of software state.
 
 ### Configuration Persistence
 

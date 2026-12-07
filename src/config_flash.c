@@ -3,7 +3,6 @@
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "pico/flash.h"
-#include "pico/multicore.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -144,7 +143,7 @@ typedef struct {
     size_t size;
 } flash_write_context_t;
 
-// Flash write callback (called with interrupts disabled)
+// Flash write callback (called by flash_safe_execute with interrupts disabled)
 static void flash_write_callback(void* param) {
     flash_write_context_t* ctx = (flash_write_context_t*)param;
 
@@ -238,25 +237,13 @@ bool config_save(void) {
     // Feed watchdog before flash operation since it blocks all interrupts
     watchdog_update();
 
-    // Try to lock out the other core (with timeout) - still needed for dual-core safety
-    bool lockout_ok = multicore_lockout_start_timeout_us(1000000);  // 1 second timeout
-    if (!lockout_ok) {
-        printf("Config: Failed to lock out other core\n");
+    // flash_safe_execute disables interrupts (and would pause the other core
+    // if it were running) for the duration of the erase/program.
+    int rc = flash_safe_execute(flash_write_callback, &ctx, 1000);
+    if (rc != PICO_OK) {
+        printf("Config: flash_safe_execute failed (%d)\n", rc);
         return false;
     }
-
-    // Disable interrupts and do flash operation
-    uint32_t ints = save_and_disable_interrupts();
-
-    // Erase and program flash directly
-    flash_range_erase(CONFIG_FLASH_OFFSET, FLASH_SECTOR_SIZE);
-    size_t write_size = (ctx.size + FLASH_PAGE_SIZE - 1) & ~(FLASH_PAGE_SIZE - 1);
-    flash_range_program(CONFIG_FLASH_OFFSET, ctx.data, write_size);
-
-    restore_interrupts(ints);
-
-    // Release other core
-    multicore_lockout_end_blocking();
 
     // Verify the write
     const sprinkler_config_t* flash_config = (const sprinkler_config_t*)CONFIG_FLASH_ADDR;

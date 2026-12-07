@@ -1,6 +1,7 @@
 #ifndef LCD_H
 #define LCD_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // I2C Configuration for SprinklerMaster
@@ -10,6 +11,7 @@
 
 // Public API Functions
 void lcd_init(void);
+bool lcd_is_present(void);
 void lcd_clear(void);
 void lcd_set_text(uint8_t row, uint8_t col, const char* text);
 

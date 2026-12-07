@@ -57,34 +57,71 @@ static const char *find_param(int numParams, char *params[], char *values[], con
     return NULL;
 }
 
-// Check if WiFi is connected
+// ---------------------------------------------------------------------------
+// WiFi health / reconnect
+//
+// The old code called cyw43_arch_wifi_connect_timeout_ms() which blocks for
+// up to 30 s. With a single core (and a single watchdog feeder) that would
+// trip the 8 s watchdog, so reconnection is now an asynchronous state machine
+// driven from network_poll() on every main-loop iteration.
+// ---------------------------------------------------------------------------
+
+#define WIFI_CHECK_INTERVAL_MS     30000            // How often to check the link
+#define WIFI_CONNECT_TIMEOUT_MS    30000            // Give up on one attempt after this
+#define WIFI_SELF_HEAL_REBOOT_MS   (15UL * 60 * 1000) // Down this long -> reboot
+#define AP_FALLBACK_RETRY_MS       (10UL * 60 * 1000) // In AP fallback, retry STA after this
+
+typedef enum {
+    WIFI_STATE_IDLE = 0,     // Connected, or waiting for next check
+    WIFI_STATE_CONNECTING,   // Async join in progress
+} wifi_state_t;
+
+static wifi_state_t g_wifi_state = WIFI_STATE_IDLE;
+static uint32_t g_wifi_last_check_ms = 0;
+static uint32_t g_wifi_connect_start_ms = 0;
+static uint32_t g_wifi_down_since_ms = 0;   // 0 = link is up
+static bool g_ap_fallback = false;          // AP mode because STA failed (creds exist)
+static uint32_t g_ap_start_ms = 0;
+static bool g_wifi_creds_changed = false;   // User saved new creds in AP mode
+
+// Static IP string buffer (ip4addr_ntoa uses a shared static buffer)
+static char g_ip_str[16] = "";
+
+// Check if WiFi is connected AND has an IP address
 static bool wifi_is_connected(void) {
-    int status = cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
-    return (status == CYW43_LINK_JOIN);
+    return cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA) == CYW43_LINK_UP;
 }
 
-// Attempt to reconnect WiFi
-static bool wifi_reconnect(void) {
+static void wifi_update_ip(void) {
+    if (netif_default) {
+        ip4addr_ntoa_r(netif_ip4_addr(netif_default), g_ip_str, sizeof(g_ip_str));
+    } else {
+        g_ip_str[0] = '\0';
+    }
+    ip4_addr = g_ip_str;
+}
+
+// Disable the CYW43 aggressive power-save mode. Power save is a well-known
+// cause of Pico W WiFi drop-outs and missed packets; the extra power draw is
+// a few tens of mW.
+static void wifi_disable_power_save(void) {
+    cyw43_wifi_pm(&cyw43_state, cyw43_pm_value(CYW43_NO_POWERSAVE_MODE, 20, 1, 1, 1));
+}
+
+// Start an asynchronous reconnect attempt
+static void wifi_start_reconnect(uint32_t now_ms) {
     printf("Network: Attempting WiFi reconnection...\n");
     lcd_display_set_status("WiFi Reconnect");
 
-    const char *ssid = config_get_ssid();
-    const char *password = config_get_password();
-
-    int result = cyw43_arch_wifi_connect_timeout_ms(
-        ssid, password, CYW43_AUTH_WPA2_AES_PSK, 30000);
-
-    if (result == 0) {
-        printf("Network: WiFi reconnected!\n");
-        ip4_addr = ip4addr_ntoa(netif_default ? &netif_default->ip_addr : NULL);
-        printf("Network: IP address %s\n", ip4_addr);
-        lcd_display_set_ip(ip4_addr);
-        lcd_display_startup_complete();
-        return true;
-    } else {
-        printf("Network: WiFi reconnection failed (error %d)\n", result);
-        return false;
+    int err = cyw43_arch_wifi_connect_async(config_get_ssid(), config_get_password(),
+                                            CYW43_AUTH_WPA2_AES_PSK);
+    if (err) {
+        printf("Network: Reconnect start failed (error %d)\n", err);
+        g_wifi_state = WIFI_STATE_IDLE;
+        return;
     }
+    g_wifi_state = WIFI_STATE_CONNECTING;
+    g_wifi_connect_start_ms = now_ms;
 }
 
 static const char *cgi_handler_default(int index, int numParams, char *params[],
@@ -435,6 +472,8 @@ static const char *cgi_handler_wifi_save(int index, int numParams, char *params[
     printf("WiFi save: SSID='%s'\n", decoded_ssid);
     config_set_wifi(decoded_ssid, decoded_pass);
 
+    g_wifi_creds_changed = true;
+
     if (config_save()) {
         printf("WiFi credentials saved to flash\n");
         return "/api/success.json";
@@ -447,6 +486,7 @@ static const char *cgi_handler_wifi_clear(int index, int numParams, char *params
                                            char *value[]) {
     printf("wifi clear API called\n");
     config_set_wifi("", "");
+    g_wifi_creds_changed = true;
     if (config_save()) {
         printf("WiFi credentials cleared\n");
         return "/api/success.json";
@@ -721,6 +761,14 @@ static u16_t ssi_handler(int index, char *insert, int insertlen) {
         break;
     }
 
+    // snprintf returns the length it *wanted* to write. If output was
+    // truncated, returning that would make httpd send bytes past the end of
+    // the insert buffer. Clamp to what is actually in the buffer.
+    if ((int)printed < 0) {
+        printed = 0;
+    } else if (insertlen > 0 && printed >= (size_t)insertlen) {
+        printed = (size_t)insertlen - 1;
+    }
     return (u16_t)printed;
 }
 
@@ -768,6 +816,7 @@ static bool network_init_ap(void) {
     netif_set_default(n);
 
     ip4_addr = "192.168.4.1";
+    g_ap_start_ms = to_ms_since_boot(get_absolute_time());
 
     // Start DHCP server
     err_t err = dhserv_init(&dhcp_config);
@@ -803,6 +852,7 @@ bool network_init(void) {
     // Check flash for WiFi credentials
     const char *ssid = config_get_ssid();
     if (ssid[0] == '\0') {
+        g_ap_fallback = false;
         return network_init_ap();
     }
 
@@ -817,6 +867,9 @@ bool network_init(void) {
     if (cyw43_arch_wifi_connect_timeout_ms(ssid, password,
                                            CYW43_AUTH_WPA2_AES_PSK, 30000)) {
         printf("Network: Failed to connect to WiFi, falling back to AP setup mode\n");
+        printf("Network: Will reboot and retry '%s' in %lu minutes\n",
+               ssid, (unsigned long)(AP_FALLBACK_RETRY_MS / 60000));
+        g_ap_fallback = true;
         lcd_display_set_status("WiFi Failed");
         cyw43_arch_deinit();
         if (cyw43_arch_init()) {
@@ -827,10 +880,11 @@ bool network_init(void) {
     }
 
     printf("Network: Connected!\n");
+    wifi_disable_power_save();
     sleep_ms(1000);
 
     // Get IP address
-    ip4_addr = ip4addr_ntoa(netif_default ? &netif_default->ip_addr : NULL);
+    wifi_update_ip();
     printf("Network: IP address %s\n", ip4_addr);
     lcd_display_set_ip(ip4_addr);
 
@@ -863,12 +917,67 @@ bool network_init(void) {
     return true;
 }
 
-// Check WiFi connection status and reconnect if needed
-// Call periodically from main loop (~30 seconds)
-void network_check_wifi(void) {
-    if (!wifi_is_connected()) {
-        printf("Network: WiFi disconnected, attempting reconnection\n");
-        wifi_reconnect();
+// WiFi health check / reconnect state machine. Never blocks.
+void network_poll(void) {
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+
+    // AP fallback: we have saved credentials but couldn't join at boot (for
+    // example the router was still booting after a power cut). Previously the
+    // unit stayed in AP mode forever and never watered on schedule. Now we
+    // reboot periodically to retry the saved network, as long as nothing is
+    // watering and the user hasn't just entered new credentials (they'll use
+    // the Reboot button in that case).
+    if (g_ap_mode) {
+        if (g_ap_fallback && !g_wifi_creds_changed &&
+            (now_ms - g_ap_start_ms) >= AP_FALLBACK_RETRY_MS &&
+            zones_get_active() == 0) {
+            printf("Network: AP fallback timeout, rebooting to retry WiFi '%s'\n",
+                   config_get_ssid());
+            g_reboot_pending = true;
+        }
+        return;
+    }
+
+    if (g_wifi_state == WIFI_STATE_CONNECTING) {
+        int status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+        if (status == CYW43_LINK_UP) {
+            g_wifi_state = WIFI_STATE_IDLE;
+            g_wifi_down_since_ms = 0;
+            wifi_disable_power_save();
+            wifi_update_ip();
+            printf("Network: WiFi reconnected! IP address %s\n", ip4_addr);
+            lcd_display_set_ip(ip4_addr);
+            lcd_display_startup_complete();
+        } else if (status == CYW43_LINK_FAIL || status == CYW43_LINK_NONET ||
+                   status == CYW43_LINK_BADAUTH ||
+                   (now_ms - g_wifi_connect_start_ms) >= WIFI_CONNECT_TIMEOUT_MS) {
+            printf("Network: WiFi reconnection failed (status %d)\n", status);
+            g_wifi_state = WIFI_STATE_IDLE;
+            g_wifi_last_check_ms = now_ms;  // Wait a full interval before retrying
+        }
+    } else if ((now_ms - g_wifi_last_check_ms) >= WIFI_CHECK_INTERVAL_MS) {
+        g_wifi_last_check_ms = now_ms;
+        if (wifi_is_connected()) {
+            g_wifi_down_since_ms = 0;
+        } else {
+            if (g_wifi_down_since_ms == 0) {
+                g_wifi_down_since_ms = now_ms ? now_ms : 1;
+            }
+            printf("Network: WiFi disconnected, attempting reconnection\n");
+            wifi_start_reconnect(now_ms);
+        }
+    }
+
+    // Self-heal: if WiFi has been down for a long time despite reconnect
+    // attempts, the WiFi chip/driver may be wedged (more likely when the box
+    // is very hot). A clean reboot fully resets it. Never reboot mid-watering;
+    // the schedule runs from the RTC clock regardless of WiFi.
+    if (g_wifi_down_since_ms != 0 &&
+        (now_ms - g_wifi_down_since_ms) >= WIFI_SELF_HEAL_REBOOT_MS &&
+        zones_get_active() == 0) {
+        printf("Network: WiFi down for %lu s, rebooting to recover\n",
+               (unsigned long)((now_ms - g_wifi_down_since_ms) / 1000));
+        g_reboot_pending = true;
     }
 }
 
@@ -880,4 +989,8 @@ bool network_is_ap_mode(void) {
 // Returns true if a reboot has been requested (stops watchdog feeding)
 bool network_reboot_pending(void) {
     return g_reboot_pending;
+}
+
+void network_request_reboot(void) {
+    g_reboot_pending = true;
 }

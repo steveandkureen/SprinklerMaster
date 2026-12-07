@@ -26,6 +26,10 @@ void fault_tolerance_save_boot_stats(void);
 // Enable watchdog (call after startup stabilization)
 void fault_tolerance_enable_watchdog(void);
 
+// Mark the next watchdog reset as a deliberate reboot (web UI / self-heal)
+// so it is not counted as a hang in the watchdog reset counter.
+void fault_tolerance_mark_intentional_reboot(void);
+
 // Log memory statistics (call periodically to monitor)
 void fault_tolerance_log_memory_stats(void);
 

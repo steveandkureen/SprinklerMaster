@@ -6,15 +6,27 @@
 #include <stdio.h>
 
 // Zone start time for safety timeout
-static volatile uint32_t zone_start_time_ms = 0;
-static volatile bool zone_safety_active = false;
+static uint32_t zone_start_time_ms = 0;
+static bool zone_safety_active = false;
+static uint8_t zone_safety_zone = 0;  // Zone the timer is tracking
+
+// Marker written to watchdog scratch[0] before a planned reboot
+#define INTENTIONAL_REBOOT_MAGIC 0x5EB0071Du
 
 // Track if watchdog caused last reset
 static bool watchdog_caused_reset = false;
 
 void fault_tolerance_init(void) {
-    // Check if we're recovering from a watchdog reset
-    watchdog_caused_reset = watchdog_caused_reboot();
+    // Check if we're recovering from a watchdog reset. Deliberate reboots
+    // (web UI "reboot", WiFi self-heal) also go through the watchdog, so they
+    // leave a marker in a scratch register that survives the reset.
+    bool intentional = (watchdog_hw->scratch[0] == INTENTIONAL_REBOOT_MAGIC);
+    watchdog_hw->scratch[0] = 0;
+    watchdog_caused_reset = watchdog_caused_reboot() && !intentional;
+
+    if (intentional) {
+        printf("Reboot: planned reboot (web UI or WiFi self-heal)\n");
+    }
 
     if (watchdog_caused_reset) {
         printf("\n!!! WATCHDOG RESET DETECTED !!!\n");
@@ -42,10 +54,14 @@ void fault_tolerance_check_zone_timeout(void) {
     uint8_t active_zone = zones_get_active();
 
     if (active_zone > 0) {
-        if (!zone_safety_active) {
-            // Zone just turned on - record start time
+        if (!zone_safety_active || active_zone != zone_safety_zone) {
+            // Zone just turned on, or a program moved straight on to the next
+            // zone - (re)start the timer. Previously the timer was not reset
+            // when a program switched zones, so any program longer than 4
+            // hours in total was cut off by the safety timeout.
             zone_start_time_ms = to_ms_since_boot(get_absolute_time());
             zone_safety_active = true;
+            zone_safety_zone = active_zone;
         } else {
             // Check if zone has been on too long
             uint32_t now_ms = to_ms_since_boot(get_absolute_time());
@@ -83,6 +99,10 @@ void fault_tolerance_enable_watchdog(void) {
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
     printf("Watchdog enabled (%dms timeout)\n", WATCHDOG_TIMEOUT_MS);
+}
+
+void fault_tolerance_mark_intentional_reboot(void) {
+    watchdog_hw->scratch[0] = INTENTIONAL_REBOOT_MAGIC;
 }
 
 void fault_tolerance_log_memory_stats(void) {

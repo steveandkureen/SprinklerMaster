@@ -14,6 +14,18 @@
 // LCD width
 #define LCD_WIDTH 16
 
+// Last text written to each LCD row, so unchanged rows aren't rewritten
+// (each 16-char write costs ~40ms of blocking I2C at 50kHz)
+static char last_line[2][LCD_WIDTH + 1] = {"", ""};
+
+static void write_line(uint8_t row, const char *text) {
+    if (strcmp(last_line[row], text) == 0) {
+        return;
+    }
+    lcd_set_text(row, 0, text);
+    snprintf(last_line[row], sizeof(last_line[row]), "%s", text);
+}
+
 // Shared state (no mutex needed in single-threaded mode)
 static char startup_status[LCD_WIDTH + 1] = "";
 static char ip_address[LCD_WIDTH + 1] = "";
@@ -250,6 +262,11 @@ void lcd_display_init(void) {
 
 // Polling function - called periodically from main loop
 void lcd_display_poll(void) {
+    // Nothing to do if no LCD is attached
+    if (!lcd_is_present()) {
+        return;
+    }
+
     char line0[LCD_WIDTH + 1];
     char line1[LCD_WIDTH + 1];
     uint32_t now_ms = to_ms_since_boot(get_absolute_time());
@@ -258,8 +275,8 @@ void lcd_display_poll(void) {
     if (network_is_ap_mode()) {
         format_line(line0, "Setup Mode");
         format_line(line1, "192.168.4.1");
-        lcd_set_text(0, 0, line0);
-        lcd_set_text(1, 0, line1);
+        write_line(0, line0);
+        write_line(1, line1);
         return;
     }
 
@@ -285,7 +302,7 @@ void lcd_display_poll(void) {
         } else {
             format_line(line0, "Idle");
         }
-        lcd_set_text(0, 0, line0);
+        write_line(0, line0);
     }
 
     // Line 1: Status during startup, IP for 1 min after connection, then next schedule
@@ -317,7 +334,7 @@ void lcd_display_poll(void) {
         format_line(line1, "");
     }
 
-    lcd_set_text(1, 0, line1);
+    write_line(1, line1);
 }
 
 void lcd_display_set_status(const char *status) {

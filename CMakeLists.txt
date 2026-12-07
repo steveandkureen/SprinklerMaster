@@ -86,7 +86,6 @@ pico_enable_stdio_usb(SprinklerMaster 1)
 
 # Add the standard library to the build
 target_link_libraries(SprinklerMaster PRIVATE
-        pico_multicore
         pico_stdlib
         hardware_i2c
         hardware_watchdog

@@ -29,22 +29,31 @@ static uint8_t bin_to_bcd(uint8_t bin) {
     return ((bin / 10) << 4) | (bin % 10);
 }
 
+// Per-transaction I2C timeout. A 7-byte read at 100kHz takes < 1ms; the
+// SDK's *_blocking() variants have no timeout and will hang forever if the
+// bus gets stuck (noise, heat, a slave holding SDA low).
+#define DS3231_I2C_TIMEOUT_US 10000
+
 // Read consecutive registers from DS3231
 static bool ds3231_read_registers(uint8_t reg, uint8_t *buf, size_t len) {
-    int ret = i2c_write_blocking(DS3231_I2C_INST, DS3231_I2C_ADDR, &reg, 1, true);
-    if (ret < 0) return false;
+    int ret = i2c_write_timeout_us(DS3231_I2C_INST, DS3231_I2C_ADDR, &reg, 1, true,
+                                   DS3231_I2C_TIMEOUT_US);
+    if (ret != 1) return false;
 
-    ret = i2c_read_blocking(DS3231_I2C_INST, DS3231_I2C_ADDR, buf, len, false);
+    ret = i2c_read_timeout_us(DS3231_I2C_INST, DS3231_I2C_ADDR, buf, len, false,
+                              DS3231_I2C_TIMEOUT_US);
     return ret == (int)len;
 }
 
 // Write consecutive registers to DS3231
 static bool ds3231_write_registers(uint8_t reg, const uint8_t *data, size_t len) {
     uint8_t buf[8];
+    if (len > sizeof(buf) - 1) return false;
     buf[0] = reg;
     memcpy(&buf[1], data, len);
 
-    int ret = i2c_write_blocking(DS3231_I2C_INST, DS3231_I2C_ADDR, buf, len + 1, false);
+    int ret = i2c_write_timeout_us(DS3231_I2C_INST, DS3231_I2C_ADDR, buf, len + 1, false,
+                                   DS3231_I2C_TIMEOUT_US);
     return ret == (int)(len + 1);
 }
 

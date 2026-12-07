@@ -16,7 +16,8 @@
 #define MEMP_NUM_TCP_SEG 32
 #define MEMP_NUM_ARP_QUEUE 10
 #define PBUF_POOL_SIZE 24
-#define MEMP_NUM_SYS_TIMEOUT 16
+#define MEMP_NUM_SYS_TIMEOUT 24  // headroom for mDNS + SNTP + DHCP + httpd timers
+#define MEMP_NUM_UDP_PCB 8       // DHCP, DNS, SNTP, mDNS, DHCP server (default 4 is at the limit)
 
 // Protocol settings
 #define LWIP_ARP 1

@@ -27,6 +27,10 @@ static bool g_freeze_active = false;
 // Track configured duration for history logging
 static uint16_t g_run_duration_mins = 0;
 
+// Set when a schedule/program last-run date changes; saved to flash so that
+// interval schedules keep their cadence (and nothing re-runs) across reboots.
+static bool last_run_dirty = false;
+
 // NTP sync state
 static bool ntp_synced = false;
 static bool ntp_timeout_logged = false;
@@ -58,12 +62,32 @@ static void get_current_time(int *hour, int *minute, int *day_of_week,
 
 // Check if a weekly schedule should run now (accepts raw fields)
 static bool should_run_weekly(uint8_t day_mask, uint8_t sched_hour,
-                              uint8_t sched_minute, int hour, int minute,
-                              int day_of_week) {
+                              uint8_t sched_minute, uint16_t last_run_day,
+                              uint16_t last_run_year, int hour, int minute,
+                              int day_of_week, int day_of_year, int year) {
     if (!(day_mask & (1 << day_of_week))) {
         return false;
     }
+    // Already handled today (ran or freeze-skipped). Without this, a
+    // freeze-skip was logged on every 5 s poll for the whole minute, and a
+    // reboot during the start minute would start the zone a second time.
+    if (last_run_day == day_of_year && last_run_year == year) {
+        return false;
+    }
     return (sched_hour == hour && sched_minute == minute);
+}
+
+// Freeze protection only trusts a recent sensor reading. Previously a sensor
+// that failed (or a DHT11 out of its 0-50C range in a hot box) left the last
+// "valid" reading in place forever.
+#define SENSOR_STALE_MS (10UL * 60 * 1000)
+
+static bool sensor_reading_fresh(void) {
+    if (!g_sensor_data.valid) {
+        return false;
+    }
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    return (now_ms - g_sensor_data.last_read_ms) < SENSOR_STALE_MS;
 }
 
 // Check if an interval schedule should run now (accepts raw fields)
@@ -196,7 +220,8 @@ static void check_run_complete(void) {
 
     uint32_t now_ms = to_ms_since_boot(get_absolute_time());
 
-    if (now_ms >= current_status.run_end_ms) {
+    // Wrap-safe comparison (to_ms_since_boot wraps every ~49.7 days)
+    if ((int32_t)(now_ms - current_status.run_end_ms) >= 0) {
         printf("Zone %d complete\n", current_status.active_zone);
 
         // Log completed run to history
@@ -246,8 +271,9 @@ static void check_schedules(void) {
 
         if (sched->type == SCHEDULE_TYPE_PERMANENT) {
             should_run = should_run_weekly(sched->day_mask, sched->hour,
-                                           sched->minute, hour, minute,
-                                           day_of_week);
+                                           sched->minute, sched->last_run_day,
+                                           sched->last_run_year, hour, minute,
+                                           day_of_week, day_of_year, year);
         } else if (sched->type == SCHEDULE_TYPE_INTERVAL) {
             should_run = should_run_interval(sched->day_mask, sched->hour,
                                              sched->minute, sched->last_run_day,
@@ -260,10 +286,12 @@ static void check_schedules(void) {
                 printf("Schedule %d: skipped (freeze protection)\n", i);
                 history_log(sched->zone_id, HIST_FREEZE_SKIP, 0);
                 config_set_schedule_last_run(i, day_of_year, year);
+                last_run_dirty = true;
                 continue;
             }
             if (start_zone_run(sched->zone_id, i, sched->duration_mins)) {
                 config_set_schedule_last_run(i, day_of_year, year);
+                last_run_dirty = true;
             }
             break;
         }
@@ -290,8 +318,9 @@ static void check_programs(void) {
 
         if (prog->type == SCHEDULE_TYPE_PERMANENT) {
             should_run = should_run_weekly(prog->day_mask, prog->hour,
-                                           prog->minute, hour, minute,
-                                           day_of_week);
+                                           prog->minute, prog->last_run_day,
+                                           prog->last_run_year, hour, minute,
+                                           day_of_week, day_of_year, year);
         } else if (prog->type == SCHEDULE_TYPE_INTERVAL) {
             should_run = should_run_interval(prog->day_mask, prog->hour,
                                              prog->minute, prog->last_run_day,
@@ -304,10 +333,12 @@ static void check_programs(void) {
                 printf("Program %d '%s': skipped (freeze protection)\n", i, prog->name);
                 history_log(1, HIST_FREEZE_SKIP, 0);  // zone 1 placeholder for program-level skip
                 config_set_program_last_run(i, day_of_year, year);
+                last_run_dirty = true;
                 continue;
             }
             printf("Program %d '%s' triggered by schedule\n", i, prog->name);
             config_set_program_last_run(i, day_of_year, year);
+            last_run_dirty = true;
             scheduler_run_program(i);
             break;
         }
@@ -348,7 +379,7 @@ void scheduler_poll(void) {
     }
 
     // Update freeze protection state
-    g_freeze_active = (g_sensor_data.valid && g_sensor_data.temperature_f <= 35);
+    g_freeze_active = (sensor_reading_fresh() && g_sensor_data.temperature_f <= 35);
 
     // Check if current run is complete
     check_run_complete();
@@ -358,6 +389,14 @@ void scheduler_poll(void) {
 
     // Check programs
     check_programs();
+
+    // Persist last-run dates (at most a few flash writes per day)
+    if (last_run_dirty) {
+        last_run_dirty = false;
+        if (!config_save()) {
+            printf("Scheduler: Failed to persist last-run dates\n");
+        }
+    }
 }
 
 void scheduler_manual_run(uint8_t zone_id, uint16_t duration_mins) {
