@@ -2,6 +2,7 @@
 #define NETWORK_H
 
 #include <stdbool.h>
+#include "fault_tolerance.h"
 #include <stdint.h>
 
 // Initialize network (WiFi, NTP, HTTP server)
@@ -18,7 +19,10 @@ bool network_is_ap_mode(void);
 // Returns true if a reboot has been requested (web UI or network self-heal)
 bool network_reboot_pending(void);
 
-// Request a reboot from the main loop
+// Why the pending reboot was requested
+reboot_reason_t network_reboot_reason(void);
+
+// Request a reboot from the main loop (as if from the web UI)
 void network_request_reboot(void);
 
 // Command protocol (web/CGI handlers -> main loop)

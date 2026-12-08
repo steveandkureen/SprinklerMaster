@@ -10,6 +10,7 @@
 #include "src/zones.h"
 #include "src/lcd_display.h"
 #include "src/ds3231.h"
+#include "src/history.h"
 #include <pico/types.h>
 #include <stdio.h>
 
@@ -37,7 +38,6 @@
 #define ZONE_CHECK_INTERVAL_MS     1000
 #define MEMORY_LOG_INTERVAL_MS     60000
 #define LED_POLL_INTERVAL_MS       1000
-#define WATCHDOG_ARM_DELAY_MS      60000
 
 // Shared command queue instance (web handlers write, main loop reads)
 net_cmd_queue_t g_cmd_queue = {0};
@@ -85,9 +85,16 @@ static void process_web_commands(void) {
 }
 
 int main() {
+    // Valves off and watchdog running before anything that can hang or take
+    // time. From here on a hang anywhere - including during boot - resets
+    // the board instead of leaving it dead until someone power-cycles it.
+    fault_tolerance_zones_off_early();
+    fault_tolerance_start_boot_watchdog();
+    fault_tolerance_set_stage(STAGE_BOOT);
+
     stdio_init_all();
 
-    // Wait for USB serial to connect (so we can see boot messages)
+    // Give USB serial a moment to connect (so boot messages can be seen)
     sleep_ms(2000);
 
     printf("\n=== SprinklerMaster Starting (Single Core) ===\n");
@@ -95,11 +102,14 @@ int main() {
     // Initialize configuration from flash storage
     config_init();
 
-    // Initialize zone GPIO pins
+    // Initialize zone GPIO pins (configured pins, all off)
     zones_init();
 
-    // Initialize fault tolerance (watchdog, reset detection)
-    fault_tolerance_init();
+    // Work out why we restarted; record watchdog hangs right away
+    bool save_boot_stats = fault_tolerance_init();
+
+    // Watering history (kept across soft reboots)
+    history_init();
 
     // Initialize LCD (optional - detected automatically)
     lcd_init();
@@ -112,26 +122,32 @@ int main() {
     if (ds3231_init()) {
         printf("RTC: System clock set from DS3231\n");
     } else {
-        printf("RTC: DS3231 not available, will wait for NTP\n");
+        printf("RTC: DS3231 time not available, will wait for NTP\n");
     }
+    watchdog_update();
 
-    // Initialize network (WiFi, NTP, HTTP server)
+    // Initialize network (WiFi, NTP, HTTP server). Feeds the watchdog while
+    // it waits for the WiFi join.
+    fault_tolerance_set_stage(STAGE_BOOT_NETWORK);
     printf("Initializing network...\n");
     if (!network_init()) {
         printf("ERROR: Network initialization failed!\n");
         lcd_display_set_status("Network Failed");
     }
+    watchdog_update();
 
-    // Save boot stats
-    fault_tolerance_save_boot_stats();
+    // Boot statistics are normally written lazily with the next config save;
+    // only an unexpected (watchdog) reset is recorded immediately.
+    if (save_boot_stats) {
+        fault_tolerance_save_boot_stats();
+    }
 
     // Initialize scheduler
     scheduler_init();
 
-    printf("Main loop starting (watchdog arms in %d s)\n", WATCHDOG_ARM_DELAY_MS / 1000);
-
-    uint32_t loop_start_ms = to_ms_since_boot(get_absolute_time());
-    bool watchdog_armed = false;
+    // Switch from the long boot timeout to the normal main-loop timeout
+    fault_tolerance_enable_watchdog();
+    printf("Main loop starting\n");
 
     // Timing variables
     uint32_t last_sensor_ms = 0;
@@ -144,19 +160,23 @@ int main() {
 
     while (true) {
         // Service WiFi chip + lwIP (HTTP, DHCP, NTP, mDNS)
+        fault_tolerance_set_stage(STAGE_CYW43_POLL);
         cyw43_arch_poll();
 
         uint32_t now_ms = to_ms_since_boot(get_absolute_time());
 
         // Handle commands queued by web handlers
+        fault_tolerance_set_stage(STAGE_WEB_COMMANDS);
         process_web_commands();
 
         // WiFi health / non-blocking reconnect state machine
+        fault_tolerance_set_stage(STAGE_NETWORK_POLL);
         network_poll();
 
         // Sensor read (3 seconds)
         if ((now_ms - last_sensor_ms) >= SENSOR_POLL_INTERVAL_MS) {
             last_sensor_ms = now_ms;
+            fault_tolerance_set_stage(STAGE_SENSOR);
             sensor_poll();
         }
 
@@ -165,24 +185,28 @@ int main() {
         // is safe to run even in AP fallback mode.
         if ((now_ms - last_scheduler_ms) >= SCHEDULER_POLL_INTERVAL_MS) {
             last_scheduler_ms = now_ms;
+            fault_tolerance_set_stage(STAGE_SCHEDULER);
             scheduler_poll();
         }
 
         // LCD display update (1 second) - no-op if no LCD is attached
         if ((now_ms - last_lcd_ms) >= LCD_POLL_INTERVAL_MS) {
             last_lcd_ms = now_ms;
+            fault_tolerance_set_stage(STAGE_LCD);
             lcd_display_poll();
         }
 
         // Zone safety timeout check (1 second)
         if ((now_ms - last_zone_ms) >= ZONE_CHECK_INTERVAL_MS) {
             last_zone_ms = now_ms;
+            fault_tolerance_set_stage(STAGE_ZONE_SAFETY);
             fault_tolerance_check_zone_timeout();
         }
 
-        // Memory stats logging (60 seconds)
+        // Health logging (60 seconds)
         if ((now_ms - last_memory_ms) >= MEMORY_LOG_INTERVAL_MS) {
             last_memory_ms = now_ms;
+            fault_tolerance_set_stage(STAGE_HOUSEKEEPING);
             fault_tolerance_log_memory_stats();
         }
 
@@ -195,22 +219,12 @@ int main() {
 
         // Reboot requested (web UI, or network self-heal)
         if (network_reboot_pending()) {
-            printf("Reboot requested, turning zones off and resetting\n");
-            zones_all_off();
-            fault_tolerance_mark_intentional_reboot();
-            watchdog_enable(100, 1);
-            while (1) tight_loop_contents();
+            fault_tolerance_reboot(network_reboot_reason());
         }
 
-        // Arm the watchdog once the system has been running for a while
-        if (!watchdog_armed &&
-            (now_ms - loop_start_ms) >= WATCHDOG_ARM_DELAY_MS) {
-            fault_tolerance_enable_watchdog();
-            watchdog_armed = true;
-        }
-
-        // The ONLY place the watchdog is fed. If anything above hangs, the
-        // board resets itself within WATCHDOG_TIMEOUT_MS.
+        // The ONLY place the watchdog is fed in normal operation. If anything
+        // above hangs, the board resets itself within WATCHDOG_TIMEOUT_MS.
+        fault_tolerance_set_stage(STAGE_IDLE);
         watchdog_update();
 
         // Sleep until the WiFi chip has work for us, or 1ms, whichever is first

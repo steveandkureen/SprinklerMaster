@@ -81,13 +81,20 @@ Core 1: unused
 
 | Condition | Action |
 |-----------|--------|
-| Main loop stalls > 8 s | Hardware watchdog reset, zones forced off on boot |
-| WiFi down > 15 min (and no zone running) | Clean reboot to fully reset the WiFi chip |
-| Saved WiFi unreachable at boot (AP fallback) | Reboot and retry after 10 min, unless new credentials were entered |
-| I2C transfer stuck (LCD / DS3231) | Per-transfer timeout, LCD disabled if bus wedges |
+| Hang during boot | Watchdog (16 s) is running from the first line of `main()` |
+| Main loop stalls > 8 s | Hardware watchdog reset, zones forced off on boot; the stage it hung in is recorded |
+| WiFi down > 15 min | Clean reboot to fully reset the WiFi chip; the wait doubles after each such reboot (15 min, 30, 60 ... up to 4 h) |
+| Saved WiFi unreachable at boot (AP fallback) | Reboot and retry after 10 min, doubling up to 4 h, unless new credentials were entered |
+| Any self-heal reboot | Deferred while a zone is running, a run is queued, or one is due within 15 min |
+| Power lost while saving settings | Settings are written to two flash sectors alternately; the older good copy is used |
+| I2C transfer stuck (LCD / DS3231) | Per-transfer timeout, LCD disabled if bus wedges, DS3231 bus reset (9-clock recovery) |
 | DHT reading older than 10 min | Ignored for freeze protection |
 
 Planned reboots (web UI, self-heal) are tagged in a watchdog scratch register so they are not counted as watchdog resets in the boot statistics.
+
+### Health Monitoring
+
+`/api/diag` returns uptime, the last restart reason (power-on, brownout, watchdog hang, or planned with its reason), boot and watchdog-reset counts, the main-loop stage of the last hang, chip temperature (current and max), lowest free stack, WiFi signal and drop/reconnect counts, and lwIP heap usage and allocation failures. The Settings page shows these under **System Health**.
 
 ### Web Command Queue
 
@@ -112,7 +119,9 @@ CGI handlers (running inside lwIP callbacks) are the producer; the main loop is 
 
 ### Flash Safety
 
-Writing to flash on the RP2350 requires that no code executes from flash during the erase/program cycle. `config_save()` uses the SDK's `flash_safe_execute()`, which disables interrupts for the erase and program of the 4 KB config sector. With only one core running, no lockout of the other core is needed.
+Writing to flash on the RP2350 requires that no code executes from flash during the erase/program cycle. `config_save()` uses the SDK's `flash_safe_execute()`, which disables interrupts for the erase and program of a 4 KB config sector. With only one core running, no lockout of the other core is needed.
+
+Settings use two sectors (A/B). Each save goes to the sector that does not hold the newest valid copy, with an incrementing sequence number, and a save is skipped entirely if nothing changed. A power cut in the middle of a write can only damage the copy being written; the other one is still complete.
 
 The watchdog is fed immediately before the flash operation to prevent a reset during the write window.
 
@@ -131,7 +140,12 @@ Up to 20 schedules, each binding a zone to a time and duration. Two scheduling m
 - **Weekly**: A 7-bit day mask selects which days of the week (Sunday through Saturday) the schedule fires.
 - **Interval**: Fires every N days, tracked via `last_run_day` and `last_run_year` to survive power cycles.
 
-Each schedule stores its hour (0-23), minute (0-59), and duration in minutes. Schedules can be individually enabled or disabled without deleting them.
+Each schedule stores its hour (0-23), minute (0-59), and duration in minutes (1-240). Schedules can be individually enabled or disabled without deleting them.
+
+Runs never get silently dropped:
+
+- If a schedule or program comes due while another zone is running (or two share a start time), it is queued and starts as soon as the controller is free. Pressing **Stop** cancels the queue too.
+- If the controller was rebooting or had no valid clock at the start time, a run that hasn't happened yet today still starts up to 60 minutes late. A weekly schedule saved after its start time has passed starts from its next scheduled day.
 
 ### Programs
 
@@ -156,11 +170,11 @@ Timezone is configured as a POSIX TZ string (e.g., `MST7MDT,M3.2.0,M11.1.0`), su
 
 ### WiFi
 
-The system operates in station mode using saved credentials. If it cannot connect (no saved credentials or the network is unreachable), it falls back to AP mode. In station mode, connectivity (link up with an IP address) is checked every 30 seconds with non-blocking automatic reconnection on failure. If WiFi stays down for 15 minutes the controller reboots itself (never while a zone is running). If the saved network was unreachable at boot, the AP fallback reboots and retries the saved network every 10 minutes. Schedules keep running from the DS3231 clock while WiFi is down.
+The system operates in station mode using saved credentials. If it cannot connect (no saved credentials or the network is unreachable), it falls back to AP mode. In station mode, connectivity (link up with an IP address) is checked every 30 seconds with non-blocking automatic reconnection on failure. Before each reconnect attempt the old association is dropped, and after reconnecting `sprinkler.local` is re-announced. If WiFi stays down for 15 minutes the controller reboots itself; after each such reboot the wait doubles, up to 4 hours. If the saved network was unreachable at boot, the AP fallback reboots and retries the saved network after 10 minutes, also doubling. No self-heal reboot happens while a zone is running or within 15 minutes of a scheduled run. Schedules keep running from the DS3231 clock while WiFi is down.
 
 ### AP Setup Mode
 
-When no WiFi credentials are saved or the configured network is unavailable, the device creates an open access point named "SprinklerSetup" at `192.168.4.1` with a built-in DHCP server. A setup page (`setup.html`) allows the user to enter WiFi credentials. On submission, the credentials are saved to flash and the device reboots into station mode.
+When no WiFi credentials are saved or the configured network is unavailable, the device creates a WPA2 access point named "SprinklerSetup" (password `sprinkler`) at `192.168.4.1` with a built-in DHCP server. A setup page (`setup.html`) allows the user to enter WiFi credentials. On submission, the credentials are saved to flash and the device reboots into station mode.
 
 ### HTTP Server
 
@@ -186,15 +200,15 @@ An optional 16x2 I2C LCD (PCF8574 backpack at address `0x27`) provides at-a-glan
 
 ### Watering History
 
-A 50-event circular buffer records every watering action with the zone number, trigger source (schedule, program, manual, or freeze_skip), duration, and timestamp. The history survives in RAM but not across reboots. It is exported as a JSON array through the `/api/history.json` endpoint and displayed on the history page.
+A 50-event circular buffer records every watering action with the zone number, trigger source (schedule, program, manual, or freeze_skip), duration, and timestamp. The history is kept in RAM that is not cleared at startup (protected by a checksum), so it survives watchdog resets and planned reboots; it is lost only on a power cut. It is exported as a JSON array through the `/api/history.json` endpoint and displayed on the history page.
 
 ### Fault Tolerance
 
-An 8-second hardware watchdog is fed from exactly one place, the end of the main loop, so a hang anywhere resets the board. It is enabled after a 60-second stabilization window following boot to allow WiFi connection and NTP sync to complete without false triggers. The system detects watchdog-caused resets and maintains a persistent count of total boots and watchdog resets in flash. Zone safety timeouts provide a hardware-independent backstop: if any zone has been on for more than 4 hours, it is forcibly shut off regardless of software state.
+The hardware watchdog starts on the first line of `main()` with a 16-second timeout; boot code that waits (the WiFi join) feeds it as it goes. Once the main loop starts it drops to 8 seconds and is fed from exactly one place, the end of the loop, so a hang anywhere resets the board. Each loop stage is written to a watchdog scratch register, so after a watchdog reset the firmware reports which stage hung. The system detects watchdog-caused resets and maintains a persistent count of total boots and watchdog resets in flash. Zone safety timeouts provide a hardware-independent backstop: if any zone has been on for more than 4 hours, it is forcibly shut off regardless of software state.
 
 ### Configuration Persistence
 
-All settings (zones, schedules, programs, WiFi credentials, timezone, freeze protection) are stored in the last 4 KB flash sector at offset `0x3FF000`. The configuration block includes a magic number, a version field, and a CRC32 checksum. On boot, the CRC is verified; if it fails, defaults are loaded. The version field enables forward migration -- when the firmware expects a newer config version, it reads the raw flash, verifies the old CRC at the old offset, copies the data, zero-fills new fields, and saves. The current config version is 5.
+All settings (zones, schedules, programs, WiFi credentials, timezone, freeze protection) are stored in the last two 4 KB flash sectors (offsets `0x3FE000` and `0x3FF000`, used alternately; see Flash Safety). The configuration block includes a magic number, a version field, and a CRC32 checksum. On boot, the CRC is verified; if it fails, defaults are loaded. The version field enables forward migration -- when the firmware expects a newer config version, it reads the raw flash, verifies the old CRC at the old offset, copies the data, zero-fills new fields, and saves. The current config version is 5.
 
 ### mDNS
 
@@ -206,7 +220,7 @@ The DS3231's oscillator-stop flag (OSF) is checked on every RTC read. If the fla
 
 ### Boot Statistics
 
-Persistent counters in flash track total boot count and watchdog reset count. These are displayed on the settings page and help diagnose intermittent stability issues in the field.
+Persistent counters in flash track total boot count and watchdog reset count. A watchdog reset is saved immediately; the boot count is saved with the next settings or schedule save, so routine reboots don't wear the flash. Both are shown under **System Health** on the settings page.
 
 ---
 

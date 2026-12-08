@@ -73,6 +73,12 @@ static bool ds3231_read_time(struct tm *t) {
     t->tm_yday = 0;
     t->tm_isdst = 0;
 
+    // Reject garbage (noise on the bus, a half-written time)
+    if (t->tm_sec > 59 || t->tm_min > 59 || t->tm_hour > 23 ||
+        t->tm_mday < 1 || t->tm_mday > 31 || t->tm_mon < 0 || t->tm_mon > 11) {
+        return false;
+    }
+
     return true;
 }
 
@@ -122,6 +128,7 @@ static time_t tm_to_epoch_utc(const struct tm *t) {
 }
 
 static bool g_ds3231_available = false;
+static void ds3231_note_result(bool ok);
 
 bool ds3231_is_available(void) {
     return g_ds3231_available;
@@ -143,7 +150,9 @@ int ds3231_get_time_str(char *buf, size_t buflen) {
         return snprintf(buf, buflen, "Not connected");
 
     struct tm t;
-    if (!ds3231_read_time(&t))
+    bool ok = ds3231_read_time(&t);
+    ds3231_note_result(ok);
+    if (!ok)
         return snprintf(buf, buflen, "Read error");
 
     // Convert UTC from DS3231 to local time using the TZ env var
@@ -156,18 +165,89 @@ int ds3231_get_time_str(char *buf, size_t buflen) {
                     local.tm_hour, local.tm_min, local.tm_sec);
 }
 
-bool ds3231_init(void) {
-    // Initialize I2C1 hardware
+// I2C bus recovery. If the Pico resets in the middle of a transfer, the
+// DS3231 can be left holding SDA low, waiting for clocks that never come, and
+// every later transfer fails until power is removed. Clocking SCL up to 9
+// times by hand and sending a STOP releases it.
+static void ds3231_bus_recover(void) {
+    gpio_init(DS3231_I2C_SDA_PIN);
+    gpio_init(DS3231_I2C_SCL_PIN);
+    gpio_pull_up(DS3231_I2C_SDA_PIN);
+    gpio_pull_up(DS3231_I2C_SCL_PIN);
+    gpio_set_dir(DS3231_I2C_SDA_PIN, GPIO_IN);
+    gpio_set_dir(DS3231_I2C_SCL_PIN, GPIO_IN);
+    sleep_us(10);
+
+    if (!gpio_get(DS3231_I2C_SDA_PIN)) {
+        printf("RTC: SDA held low, recovering I2C bus\n");
+        // Open-drain style: drive low by switching to output (value 0),
+        // release by switching back to input (pull-up takes it high)
+        gpio_put(DS3231_I2C_SCL_PIN, 0);
+        for (int i = 0; i < 9 && !gpio_get(DS3231_I2C_SDA_PIN); i++) {
+            gpio_set_dir(DS3231_I2C_SCL_PIN, GPIO_OUT);
+            sleep_us(5);
+            gpio_set_dir(DS3231_I2C_SCL_PIN, GPIO_IN);
+            sleep_us(5);
+        }
+        // STOP: SDA low -> high while SCL is high
+        gpio_put(DS3231_I2C_SDA_PIN, 0);
+        gpio_set_dir(DS3231_I2C_SDA_PIN, GPIO_OUT);
+        sleep_us(5);
+        gpio_set_dir(DS3231_I2C_SDA_PIN, GPIO_IN);
+        sleep_us(5);
+    }
+}
+
+static void ds3231_bus_setup(void) {
+    ds3231_bus_recover();
     i2c_init(DS3231_I2C_INST, DS3231_I2C_BAUD);
     gpio_set_function(DS3231_I2C_SDA_PIN, GPIO_FUNC_I2C);
     gpio_set_function(DS3231_I2C_SCL_PIN, GPIO_FUNC_I2C);
     gpio_pull_up(DS3231_I2C_SDA_PIN);
     gpio_pull_up(DS3231_I2C_SCL_PIN);
+}
+
+// Consecutive failed transfers; after a few, reset the bus (rate limited)
+static int g_ds3231_failures = 0;
+static uint32_t g_last_recover_ms = 0;
+#define DS3231_RECOVER_AFTER 3
+#define DS3231_RECOVER_INTERVAL_MS 60000
+
+static void ds3231_note_result(bool ok) {
+    if (ok) {
+        g_ds3231_failures = 0;
+        return;
+    }
+    g_ds3231_failures++;
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    if (g_ds3231_failures >= DS3231_RECOVER_AFTER &&
+        (now_ms - g_last_recover_ms) >= DS3231_RECOVER_INTERVAL_MS) {
+        g_last_recover_ms = now_ms;
+        g_ds3231_failures = 0;
+        printf("RTC: repeated I2C failures, resetting bus\n");
+        ds3231_bus_setup();
+    }
+}
+
+bool ds3231_init(void) {
+    ds3231_bus_setup();
 
     // Try to read time from DS3231
     struct tm rtc_time;
     if (!ds3231_read_time(&rtc_time)) {
         printf("RTC: DS3231 I2C read failed\n");
+        return false;
+    }
+
+    // The DS3231 answers, so NTP can keep it in sync from now on
+    g_ds3231_available = true;
+
+    // Oscillator Stop Flag: the clock stopped at some point (battery dead or
+    // removed), so the time it holds can't be trusted. Wait for NTP instead.
+    uint8_t status;
+    if (ds3231_read_registers(DS3231_REG_STATUS, &status, 1) &&
+        (status & DS3231_STATUS_OSF)) {
+        printf("RTC: DS3231 oscillator had stopped (OSF set), not trusting its time\n");
         return false;
     }
 
@@ -187,13 +267,6 @@ bool ds3231_init(void) {
            rtc_time.tm_year + 1900, rtc_time.tm_mon + 1, rtc_time.tm_mday,
            rtc_time.tm_hour, rtc_time.tm_min, rtc_time.tm_sec, (long)epoch);
 
-    // Log OSF status
-    uint8_t status;
-    if (ds3231_read_registers(DS3231_REG_STATUS, &status, 1)) {
-        printf("RTC: Status register = 0x%02X (OSF=%d)\n", status, (status & DS3231_STATUS_OSF) ? 1 : 0);
-    }
-
-    g_ds3231_available = true;
     return true;
 }
 
@@ -206,10 +279,13 @@ void ds3231_sync_from_ntp(uint32_t ntp_seconds) {
 
     // Read current DS3231 time
     struct tm rtc_time;
-    if (!ds3231_read_time(&rtc_time)) {
+    bool ok = ds3231_read_time(&rtc_time);
+    ds3231_note_result(ok);
+    if (!ok) {
         printf("NTP: Could not read DS3231 to compare\n");
         return;
     }
+    g_ds3231_available = true;
 
     time_t rtc_epoch = tm_to_epoch_utc(&rtc_time);
     int32_t delta = (int32_t)ntp_seconds - (int32_t)rtc_epoch;

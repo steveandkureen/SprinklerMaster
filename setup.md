@@ -23,7 +23,7 @@ Setup Mode
 On your phone or laptop, open WiFi settings and connect to:
 
 - **Network name:** `SprinklerSetup`
-- **Password:** None (open network)
+- **Password:** `sprinkler`
 
 > **Note:** Your device may warn that this network has no internet. That's
 > expected -- stay connected.
@@ -93,6 +93,11 @@ these up.
 If the device can't connect to your WiFi (wrong password, network out of
 range, etc.), it will automatically fall back to Setup Mode. Repeat from
 Step 2.
+
+If WiFi was already set up and worked before (for example the router was
+just slow to start after a power cut), you don't need to do anything: the
+device retries your network on its own after 10 minutes, then less often
+if it keeps failing.
 
 ### Need to change WiFi credentials later
 

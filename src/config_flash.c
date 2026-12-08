@@ -3,14 +3,33 @@
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "pico/flash.h"
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 
-// Flash storage location - last 4KB sector of 4MB flash
-// Flash starts at XIP_BASE (0x10000000), 4MB = 0x400000
-// Last sector at offset 0x3FF000
-#define CONFIG_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
-#define CONFIG_FLASH_ADDR (XIP_BASE + CONFIG_FLASH_OFFSET)
+// Flash storage: two 4 KB sectors at the end of flash, used alternately
+// ("A/B"). Each save goes to the slot that does NOT hold the newest good
+// copy, and carries a sequence number. If power is lost mid-write, the other
+// slot still has a complete, valid config, so settings can never be wiped.
+//
+// Slot 1 is the original single-sector location, so configs written by older
+// firmware (no sequence trailer) are still found and loaded.
+#define CONFIG_SLOT_COUNT 2
+#define CONFIG_SLOT_OFFSET(n) (PICO_FLASH_SIZE_BYTES - (CONFIG_SLOT_COUNT - (n)) * FLASH_SECTOR_SIZE)
+#define CONFIG_SLOT_ADDR(n) (XIP_BASE + CONFIG_SLOT_OFFSET(n))
+#define CONFIG_LEGACY_SLOT 1
+
+// Sequence trailer stored right after the config structure in each slot
+#define TRAILER_MAGIC 0x51455343u  // "CSEQ"
+typedef struct {
+    uint32_t magic;
+    uint32_t seq;
+    uint32_t seq_inv;
+} config_trailer_t;
+#define TRAILER_OFFSET ((sizeof(sprinkler_config_t) + 3u) & ~3u)
+
+static int g_active_slot = -1;     // Slot holding the newest valid config
+static uint32_t g_active_seq = 0;
 
 // Current configuration in RAM
 static sprinkler_config_t g_config;
@@ -112,35 +131,11 @@ static void config_set_defaults(void) {
     g_config.crc32 = config_calculate_crc(&g_config);
 }
 
-// Verify configuration is valid
-static bool config_verify(const sprinkler_config_t* config) {
-    // Check magic number
-    if (config->magic != CONFIG_MAGIC) {
-        printf("Config: Invalid magic (0x%04X != 0x%04X)\n", config->magic, CONFIG_MAGIC);
-        return false;
-    }
-
-    // Check version (allow loading older versions in future)
-    if (config->version > CONFIG_VERSION) {
-        printf("Config: Unknown version (%d > %d)\n", config->version, CONFIG_VERSION);
-        return false;
-    }
-
-    // Verify CRC
-    uint32_t calculated_crc = config_calculate_crc(config);
-    if (config->crc32 != calculated_crc) {
-        printf("Config: CRC mismatch (0x%08lX != 0x%08lX)\n",
-               (unsigned long)config->crc32, (unsigned long)calculated_crc);
-        return false;
-    }
-
-    return true;
-}
-
 // Context for flash write operation
 typedef struct {
     const uint8_t* data;
     size_t size;
+    uint32_t offset;
 } flash_write_context_t;
 
 // Flash write callback (called by flash_safe_execute with interrupts disabled)
@@ -148,43 +143,73 @@ static void flash_write_callback(void* param) {
     flash_write_context_t* ctx = (flash_write_context_t*)param;
 
     // Erase the sector
-    flash_range_erase(CONFIG_FLASH_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_erase(ctx->offset, FLASH_SECTOR_SIZE);
 
     // Write the data (must be multiple of FLASH_PAGE_SIZE)
     // Round up size to next page boundary
     size_t write_size = (ctx->size + FLASH_PAGE_SIZE - 1) & ~(FLASH_PAGE_SIZE - 1);
-    flash_range_program(CONFIG_FLASH_OFFSET, ctx->data, write_size);
+    flash_range_program(ctx->offset, ctx->data, write_size);
+}
+
+// Read a slot's sequence number. Returns false if the slot does not hold a
+// valid config. A valid config without a trailer (written by older firmware)
+// gets sequence 0.
+static bool slot_read(int slot, uint32_t *seq_out) {
+    const sprinkler_config_t *cfg = (const sprinkler_config_t *)CONFIG_SLOT_ADDR(slot);
+    if (cfg->magic != CONFIG_MAGIC || cfg->version != CONFIG_VERSION ||
+        cfg->crc32 != config_calculate_crc(cfg)) {
+        return false;
+    }
+    const config_trailer_t *t =
+        (const config_trailer_t *)(CONFIG_SLOT_ADDR(slot) + TRAILER_OFFSET);
+    if (t->magic == TRAILER_MAGIC && t->seq_inv == ~t->seq) {
+        *seq_out = t->seq;
+    } else {
+        *seq_out = 0;
+    }
+    return true;
 }
 
 // Initialize configuration
 void config_init(void) {
-    printf("Config: Initializing flash storage...\n");
-    printf("Config: Flash offset=0x%X, addr=0x%X, sector_size=%d\n",
-           CONFIG_FLASH_OFFSET, CONFIG_FLASH_ADDR, FLASH_SECTOR_SIZE);
-    printf("Config: Structure size=%d bytes\n", sizeof(sprinkler_config_t));
+    printf("Config: Initializing flash storage (A/B slots at 0x%X and 0x%X)\n",
+           (unsigned)CONFIG_SLOT_OFFSET(0), (unsigned)CONFIG_SLOT_OFFSET(1));
+    printf("Config: Structure size=%u bytes\n", (unsigned)sizeof(sprinkler_config_t));
 
-    // Read configuration from flash
-    const sprinkler_config_t* flash_config = (const sprinkler_config_t*)CONFIG_FLASH_ADDR;
-    const uint8_t* flash_bytes = (const uint8_t*)CONFIG_FLASH_ADDR;
+    // Find the newest valid slot
+    g_active_slot = -1;
+    g_active_seq = 0;
+    for (int slot = 0; slot < CONFIG_SLOT_COUNT; slot++) {
+        uint32_t seq;
+        if (slot_read(slot, &seq)) {
+            printf("Config: Slot %d valid (seq %lu)\n", slot, (unsigned long)seq);
+            if (g_active_slot < 0 || seq > g_active_seq) {
+                g_active_slot = slot;
+                g_active_seq = seq;
+            }
+        } else {
+            printf("Config: Slot %d empty or invalid\n", slot);
+        }
+    }
 
-    // Check for v4→v5 migration: v4 has crc32 where v5 has programs[0]
-    uint16_t flash_magic = *(const uint16_t*)flash_bytes;
-    uint16_t flash_version = *(const uint16_t*)(flash_bytes + 2);
+    const uint8_t* legacy_bytes = (const uint8_t*)CONFIG_SLOT_ADDR(CONFIG_LEGACY_SLOT);
+    uint16_t flash_magic = *(const uint16_t*)legacy_bytes;
+    uint16_t flash_version = *(const uint16_t*)(legacy_bytes + 2);
 
-    if (flash_magic == CONFIG_MAGIC && flash_version == 4) {
-        printf("Config: Migrating v4 → v5...\n");
-        // v4 structure size: everything up to and including watchdog_reset_count, plus crc32
-        // The crc32 in v4 sits right after watchdog_reset_count (where programs[] now starts)
+    if (g_active_slot >= 0) {
+        memcpy(&g_config, (const void *)CONFIG_SLOT_ADDR(g_active_slot), sizeof(sprinkler_config_t));
+        printf("Config: Loaded slot %d (seq %lu)\n", g_active_slot, (unsigned long)g_active_seq);
+    } else if (flash_magic == CONFIG_MAGIC && flash_version == 4) {
+        // v4 -> v5 migration: v4 has crc32 where v5 has programs[0]
+        printf("Config: Migrating v4 -> v5...\n");
         size_t v4_data_size = offsetof(sprinkler_config_t, programs);
-        uint32_t v4_crc_stored = *(const uint32_t*)(flash_bytes + v4_data_size);
-        uint32_t v4_crc_calc = crc32_calculate(flash_bytes, v4_data_size);
+        uint32_t v4_crc_stored = *(const uint32_t*)(legacy_bytes + v4_data_size);
+        uint32_t v4_crc_calc = crc32_calculate(legacy_bytes, v4_data_size);
 
         if (v4_crc_stored == v4_crc_calc) {
-            printf("Config: v4 CRC valid, migrating\n");
             memset(&g_config, 0, sizeof(g_config));
-            memcpy(&g_config, flash_bytes, v4_data_size);
+            memcpy(&g_config, legacy_bytes, v4_data_size);
             g_config.version = CONFIG_VERSION;
-            // programs already zeroed by memset
             g_config.crc32 = config_calculate_crc(&g_config);
             config_save();
             printf("Config: Migration complete\n");
@@ -192,21 +217,18 @@ void config_init(void) {
             printf("Config: v4 CRC mismatch, using defaults\n");
             config_set_defaults();
         }
-    } else if (config_verify(flash_config)) {
-        printf("Config: Loaded valid configuration from flash\n");
-        memcpy(&g_config, flash_config, sizeof(sprinkler_config_t));
     } else {
         printf("Config: No valid configuration found, using defaults\n");
         config_set_defaults();
     }
 
-    // Increment boot count (will be saved later after init completes)
+    // Count this boot. It is written to flash lazily, with the next save
+    // that happens anyway, so routine reboots don't wear the flash.
     g_config.boot_count++;
     printf("Config: Boot count = %lu (watchdog resets = %lu)\n",
            (unsigned long)g_config.boot_count,
            (unsigned long)g_config.watchdog_reset_count);
 
-    // Print zone info
     for (int i = 0; i < MAX_ZONES; i++) {
         printf("Config: Zone %d: '%s' (GPIO %d, %s)\n",
                i + 1,
@@ -216,43 +238,55 @@ void config_init(void) {
     }
 }
 
-// Save configuration to flash
+// Save configuration to flash (to the other A/B slot)
 bool config_save(void) {
-    printf("Config: Saving to flash...\n");
-
     // Update CRC before saving
     g_config.crc32 = config_calculate_crc(&g_config);
 
-    // Prepare write context
-    // Need page-aligned buffer for flash write
+    // Nothing changed since the newest copy in flash? Skip the write.
+    if (g_active_slot >= 0 &&
+        memcmp((const void *)CONFIG_SLOT_ADDR(g_active_slot), &g_config,
+               sizeof(sprinkler_config_t)) == 0) {
+        printf("Config: Unchanged, not writing flash\n");
+        return true;
+    }
+
+    int target = (g_active_slot == 0) ? 1 : 0;
+    uint32_t seq = g_active_seq + 1;
+    printf("Config: Saving to slot %d (seq %lu)...\n", target, (unsigned long)seq);
+
     static uint8_t write_buffer[FLASH_SECTOR_SIZE] __attribute__((aligned(4)));
     memset(write_buffer, 0xFF, FLASH_SECTOR_SIZE);  // Flash erases to 0xFF
     memcpy(write_buffer, &g_config, sizeof(sprinkler_config_t));
+    config_trailer_t trailer = { TRAILER_MAGIC, seq, ~seq };
+    memcpy(write_buffer + TRAILER_OFFSET, &trailer, sizeof(trailer));
 
     flash_write_context_t ctx = {
         .data = write_buffer,
-        .size = sizeof(sprinkler_config_t)
+        .size = TRAILER_OFFSET + sizeof(trailer),
+        .offset = CONFIG_SLOT_OFFSET(target),
     };
 
     // Feed watchdog before flash operation since it blocks all interrupts
     watchdog_update();
 
-    // flash_safe_execute disables interrupts (and would pause the other core
-    // if it were running) for the duration of the erase/program.
     int rc = flash_safe_execute(flash_write_callback, &ctx, 1000);
     if (rc != PICO_OK) {
         printf("Config: flash_safe_execute failed (%d)\n", rc);
         return false;
     }
 
-    // Verify the write
-    const sprinkler_config_t* flash_config = (const sprinkler_config_t*)CONFIG_FLASH_ADDR;
-    if (!config_verify(flash_config)) {
+    uint32_t check_seq;
+    if (!slot_read(target, &check_seq) || check_seq != seq ||
+        memcmp((const void *)CONFIG_SLOT_ADDR(target), &g_config, sizeof(sprinkler_config_t)) != 0) {
         printf("Config: Verification after write failed!\n");
         return false;
     }
 
-    printf("Config: Saved successfully (CRC=0x%08lX)\n", (unsigned long)g_config.crc32);
+    g_active_slot = target;
+    g_active_seq = seq;
+    printf("Config: Saved successfully (slot %d, seq %lu, CRC=0x%08lX)\n",
+           target, (unsigned long)seq, (unsigned long)g_config.crc32);
     return true;
 }
 

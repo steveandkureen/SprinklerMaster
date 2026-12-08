@@ -55,6 +55,7 @@ pico_set_lwip_httpd_content(pico_httpd_content INTERFACE
       ${CMAKE_CURRENT_LIST_DIR}/content/settings.shtml
       ${CMAKE_CURRENT_LIST_DIR}/content/history.shtml
       ${CMAKE_CURRENT_LIST_DIR}/content/api/history.json
+      ${CMAKE_CURRENT_LIST_DIR}/content/api/diag.json
       )
 
 # Add executable. Default name is the project name, version 0.1
@@ -89,6 +90,7 @@ target_link_libraries(SprinklerMaster PRIVATE
         pico_stdlib
         hardware_i2c
         hardware_watchdog
+        hardware_adc
         pico_flash
         pico_cyw43_arch_lwip_poll
         pico_lwip_http

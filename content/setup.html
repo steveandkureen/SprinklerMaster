@@ -25,10 +25,10 @@ button:disabled{background:#555;cursor:not-allowed}
 <h1>SprinklerMaster</h1>
 <p class="sub">WiFi Setup</p>
 <form id="f" onsubmit="return doSave()">
-<label for="s">WiFi Network (SSID)</label>
-<input id="s" name="ssid" required maxlength="32" autocomplete="off">
+<label for="s">WiFi Network (SSID, case-sensitive)</label>
+<input id="s" name="ssid" required maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
 <label for="p">Password</label>
-<input id="p" name="pass" type="password" maxlength="64">
+<input id="p" name="pass" type="password" maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false">
 <button type="submit" id="btn">Save &amp; Reboot</button>
 </form>
 <div id="msg"></div>

@@ -26,6 +26,7 @@ static bool g_freeze_active = false;
 
 // Track configured duration for history logging
 static uint16_t g_run_duration_mins = 0;
+static uint32_t g_run_start_ms = 0;  // when the current zone run started
 
 // Set when a schedule/program last-run date changes; saved to flash so that
 // interval schedules keep their cadence (and nothing re-runs) across reboots.
@@ -60,7 +61,19 @@ static void get_current_time(int *hour, int *minute, int *day_of_week,
     }
 }
 
-// Check if a weekly schedule should run now (accepts raw fields)
+// How late a run may still start. Covers a reboot or slow boot that spans
+// the start minute. (Runs that come due while another zone is running are
+// queued instead, see below, and wait as long as needed.)
+#define CATCHUP_WINDOW_MIN 60
+
+// Minutes between the scheduled time and now, if now is within the catch-up
+// window after it (0 = exactly on time). -1 otherwise.
+static int minutes_late(uint8_t sched_hour, uint8_t sched_minute, int hour, int minute) {
+    int late = (hour * 60 + minute) - (sched_hour * 60 + sched_minute);
+    return (late >= 0 && late <= CATCHUP_WINDOW_MIN) ? late : -1;
+}
+
+// Check if a weekly schedule is due (accepts raw fields)
 static bool should_run_weekly(uint8_t day_mask, uint8_t sched_hour,
                               uint8_t sched_minute, uint16_t last_run_day,
                               uint16_t last_run_year, int hour, int minute,
@@ -68,13 +81,11 @@ static bool should_run_weekly(uint8_t day_mask, uint8_t sched_hour,
     if (!(day_mask & (1 << day_of_week))) {
         return false;
     }
-    // Already handled today (ran or freeze-skipped). Without this, a
-    // freeze-skip was logged on every 5 s poll for the whole minute, and a
-    // reboot during the start minute would start the zone a second time.
+    // Already handled today (ran or freeze-skipped)
     if (last_run_day == day_of_year && last_run_year == year) {
         return false;
     }
-    return (sched_hour == hour && sched_minute == minute);
+    return minutes_late(sched_hour, sched_minute, hour, minute) >= 0;
 }
 
 // Freeze protection only trusts a recent sensor reading. Previously a sensor
@@ -95,12 +106,15 @@ static bool should_run_interval(uint8_t day_mask, uint8_t sched_hour,
                                 uint8_t sched_minute, uint16_t last_run_day,
                                 uint16_t last_run_year, int hour, int minute,
                                 int day_of_year, int year) {
-    if (sched_hour != hour || sched_minute != minute) {
+    int late = minutes_late(sched_hour, sched_minute, hour, minute);
+    if (late < 0) {
         return false;
     }
 
     if (last_run_year == 0) {
-        return true;
+        // Never run: only start on the exact minute, so a schedule saved
+        // just after its start time doesn't fire immediately.
+        return late == 0;
     }
 
     int days_since_last = 0;
@@ -152,6 +166,7 @@ static bool start_zone_run(uint8_t zone_id, uint8_t schedule_id,
         current_status.remaining_mins = duration_mins;
         current_status.run_end_ms = now_ms + ((uint32_t)duration_mins * 60 * 1000);
         g_run_duration_mins = duration_mins;
+        g_run_start_ms = now_ms;
 
         printf("Zone %d started for %d min\n", zone_id, duration_mins);
         return true;
@@ -246,66 +261,102 @@ static void check_run_complete(void) {
     }
 }
 
-// Check all schedules
-static void check_schedules(void) {
-    int hour, minute, day_of_week, day_of_year, year;
-    get_current_time(&hour, &minute, &day_of_week, &day_of_year, &year);
+// ---------------------------------------------------------------------------
+// Pending-run queue
+//
+// Previously a schedule only started if nothing else was running during its
+// start minute, so two schedules with the same start time (or one that came
+// due during a long program) silently never ran. Now due runs are queued and
+// started in order as soon as the controller is free.
+// ---------------------------------------------------------------------------
+#define RUN_QUEUE_SIZE 8
+#define RUN_KIND_SCHEDULE 1
+#define RUN_KIND_PROGRAM  2
 
-    // Don't start new schedules if one is already running
-    if (current_status.active_zone > 0) {
-        return;
-    }
+typedef struct {
+    uint8_t kind;
+    uint8_t id;
+} queued_run_t;
 
-    for (int i = 1; i <= MAX_SCHEDULES; i++) {
-        const schedule_config_t *sched = config_get_schedule(i);
-        if (!sched) {
-            continue;
-        }
+static queued_run_t run_queue[RUN_QUEUE_SIZE];
+static int run_queue_len = 0;
 
-        // Skip unused or disabled schedules
-        if (sched->zone_id == 0 || sched->zone_id > MAX_ZONES || !sched->enabled) {
-            continue;
-        }
-
-        bool should_run = false;
-
-        if (sched->type == SCHEDULE_TYPE_PERMANENT) {
-            should_run = should_run_weekly(sched->day_mask, sched->hour,
-                                           sched->minute, sched->last_run_day,
-                                           sched->last_run_year, hour, minute,
-                                           day_of_week, day_of_year, year);
-        } else if (sched->type == SCHEDULE_TYPE_INTERVAL) {
-            should_run = should_run_interval(sched->day_mask, sched->hour,
-                                             sched->minute, sched->last_run_day,
-                                             sched->last_run_year, hour, minute,
-                                             day_of_year, year);
-        }
-
-        if (should_run) {
-            if (g_freeze_active) {
-                printf("Schedule %d: skipped (freeze protection)\n", i);
-                history_log(sched->zone_id, HIST_FREEZE_SKIP, 0);
-                config_set_schedule_last_run(i, day_of_year, year);
-                last_run_dirty = true;
-                continue;
-            }
-            if (start_zone_run(sched->zone_id, i, sched->duration_mins)) {
-                config_set_schedule_last_run(i, day_of_year, year);
-                last_run_dirty = true;
-            }
-            break;
+static bool run_queue_contains(uint8_t kind, uint8_t id) {
+    for (int i = 0; i < run_queue_len; i++) {
+        if (run_queue[i].kind == kind && run_queue[i].id == id) {
+            return true;
         }
     }
+    return false;
 }
 
-// Check all programs
-static void check_programs(void) {
-    int hour, minute, day_of_week, day_of_year, year;
-    get_current_time(&hour, &minute, &day_of_week, &day_of_year, &year);
-
-    // Don't start if something is already running
-    if (current_status.active_zone > 0) {
+static void run_queue_push(uint8_t kind, uint8_t id) {
+    if (run_queue_contains(kind, id)) {
         return;
+    }
+    if (run_queue_len >= RUN_QUEUE_SIZE) {
+        printf("Scheduler: run queue full, dropping %s %d\n",
+               kind == RUN_KIND_SCHEDULE ? "schedule" : "program", id);
+        return;
+    }
+    run_queue[run_queue_len].kind = kind;
+    run_queue[run_queue_len].id = id;
+    run_queue_len++;
+    printf("Scheduler: queued %s %d (%d waiting)\n",
+           kind == RUN_KIND_SCHEDULE ? "schedule" : "program", id, run_queue_len);
+}
+
+static bool run_queue_pop(queued_run_t *out) {
+    if (run_queue_len == 0) {
+        return false;
+    }
+    *out = run_queue[0];
+    for (int i = 1; i < run_queue_len; i++) {
+        run_queue[i - 1] = run_queue[i];
+    }
+    run_queue_len--;
+    return true;
+}
+
+static bool scheduler_busy(void) {
+    return current_status.active_zone > 0 || program_state.active_program_id > 0;
+}
+
+// Find schedules and programs that are due and queue them (or record a
+// freeze skip). Nothing is started here.
+static void collect_due_runs(int hour, int minute, int day_of_week,
+                             int day_of_year, int year) {
+    for (int i = 1; i <= MAX_SCHEDULES; i++) {
+        const schedule_config_t *sched = config_get_schedule(i);
+        if (!sched || sched->zone_id == 0 || sched->zone_id > MAX_ZONES || !sched->enabled) {
+            continue;
+        }
+        if (run_queue_contains(RUN_KIND_SCHEDULE, i)) {
+            continue;
+        }
+
+        bool due = false;
+        if (sched->type == SCHEDULE_TYPE_PERMANENT) {
+            due = should_run_weekly(sched->day_mask, sched->hour, sched->minute,
+                                    sched->last_run_day, sched->last_run_year,
+                                    hour, minute, day_of_week, day_of_year, year);
+        } else if (sched->type == SCHEDULE_TYPE_INTERVAL) {
+            due = should_run_interval(sched->day_mask, sched->hour, sched->minute,
+                                      sched->last_run_day, sched->last_run_year,
+                                      hour, minute, day_of_year, year);
+        }
+        if (!due) {
+            continue;
+        }
+
+        if (g_freeze_active) {
+            printf("Schedule %d: skipped (freeze protection)\n", i);
+            history_log(sched->zone_id, HIST_FREEZE_SKIP, 0);
+            config_set_schedule_last_run(i, day_of_year, year);
+            last_run_dirty = true;
+            continue;
+        }
+        run_queue_push(RUN_KIND_SCHEDULE, i);
     }
 
     for (int i = 1; i <= MAX_PROGRAMS; i++) {
@@ -313,34 +364,73 @@ static void check_programs(void) {
         if (!prog || !prog->enabled || prog->step_count == 0) {
             continue;
         }
-
-        bool should_run = false;
-
-        if (prog->type == SCHEDULE_TYPE_PERMANENT) {
-            should_run = should_run_weekly(prog->day_mask, prog->hour,
-                                           prog->minute, prog->last_run_day,
-                                           prog->last_run_year, hour, minute,
-                                           day_of_week, day_of_year, year);
-        } else if (prog->type == SCHEDULE_TYPE_INTERVAL) {
-            should_run = should_run_interval(prog->day_mask, prog->hour,
-                                             prog->minute, prog->last_run_day,
-                                             prog->last_run_year, hour, minute,
-                                             day_of_year, year);
+        if (run_queue_contains(RUN_KIND_PROGRAM, i) ||
+            program_state.active_program_id == i) {
+            continue;
         }
 
-        if (should_run) {
-            if (g_freeze_active) {
-                printf("Program %d '%s': skipped (freeze protection)\n", i, prog->name);
-                history_log(1, HIST_FREEZE_SKIP, 0);  // zone 1 placeholder for program-level skip
-                config_set_program_last_run(i, day_of_year, year);
-                last_run_dirty = true;
-                continue;
-            }
-            printf("Program %d '%s' triggered by schedule\n", i, prog->name);
+        bool due = false;
+        if (prog->type == SCHEDULE_TYPE_PERMANENT) {
+            due = should_run_weekly(prog->day_mask, prog->hour, prog->minute,
+                                    prog->last_run_day, prog->last_run_year,
+                                    hour, minute, day_of_week, day_of_year, year);
+        } else if (prog->type == SCHEDULE_TYPE_INTERVAL) {
+            due = should_run_interval(prog->day_mask, prog->hour, prog->minute,
+                                      prog->last_run_day, prog->last_run_year,
+                                      hour, minute, day_of_year, year);
+        }
+        if (!due) {
+            continue;
+        }
+
+        if (g_freeze_active) {
+            printf("Program %d '%s': skipped (freeze protection)\n", i, prog->name);
+            history_log(1, HIST_FREEZE_SKIP, 0);  // zone 1 placeholder for program-level skip
             config_set_program_last_run(i, day_of_year, year);
             last_run_dirty = true;
-            scheduler_run_program(i);
-            break;
+            continue;
+        }
+        run_queue_push(RUN_KIND_PROGRAM, i);
+    }
+}
+
+// If nothing is running, start the next queued run
+static void start_next_queued(int day_of_year, int year) {
+    queued_run_t run;
+    while (!scheduler_busy() && run_queue_pop(&run)) {
+        if (run.kind == RUN_KIND_SCHEDULE) {
+            const schedule_config_t *sched = config_get_schedule(run.id);
+            if (!sched || !sched->enabled || sched->zone_id == 0) {
+                continue;  // Deleted or disabled while waiting
+            }
+            // Mark handled whether or not it starts, so a disabled zone
+            // doesn't make it retry every poll.
+            config_set_schedule_last_run(run.id, day_of_year, year);
+            last_run_dirty = true;
+            if (g_freeze_active) {
+                printf("Schedule %d: skipped (freeze protection)\n", run.id);
+                history_log(sched->zone_id, HIST_FREEZE_SKIP, 0);
+                continue;
+            }
+            printf("Schedule %d: starting zone %d\n", run.id, sched->zone_id);
+            if (!start_zone_run(sched->zone_id, run.id, sched->duration_mins)) {
+                printf("Schedule %d: zone %d could not start (disabled or invalid)\n",
+                       run.id, sched->zone_id);
+            }
+        } else {
+            const program_config_t *prog = config_get_program(run.id);
+            if (!prog || !prog->enabled || prog->step_count == 0) {
+                continue;
+            }
+            config_set_program_last_run(run.id, day_of_year, year);
+            last_run_dirty = true;
+            if (g_freeze_active) {
+                printf("Program %d '%s': skipped (freeze protection)\n", run.id, prog->name);
+                history_log(1, HIST_FREEZE_SKIP, 0);
+                continue;
+            }
+            printf("Program %d '%s' triggered by schedule\n", run.id, prog->name);
+            scheduler_run_program(run.id);
         }
     }
 }
@@ -384,11 +474,12 @@ void scheduler_poll(void) {
     // Check if current run is complete
     check_run_complete();
 
-    // Check schedules (priority over programs)
-    check_schedules();
+    int hour, minute, day_of_week, day_of_year, year;
+    get_current_time(&hour, &minute, &day_of_week, &day_of_year, &year);
 
-    // Check programs
-    check_programs();
+    // Queue anything that is due, then start the next run if we're free
+    collect_due_runs(hour, minute, day_of_week, day_of_year, year);
+    start_next_queued(day_of_year, year);
 
     // Persist last-run dates (at most a few flash writes per day)
     if (last_run_dirty) {
@@ -406,15 +497,37 @@ void scheduler_manual_run(uint8_t zone_id, uint16_t duration_mins) {
 }
 
 void scheduler_stop_current(void) {
-    // Stop aborts any running program
+    // Work out how this run was started before clearing program state
+    bool was_program = program_state.active_program_id > 0;
+
+    // Stop aborts any running program, and anything waiting to run
     clear_program_state();
+    if (run_queue_len > 0) {
+        // Mark the cancelled runs as done for today, otherwise the catch-up
+        // window would queue them straight back up on the next poll
+        printf("Scheduler: Stop also cancels %d queued run(s)\n", run_queue_len);
+        int hour, minute, day_of_week, day_of_year, year;
+        get_current_time(&hour, &minute, &day_of_week, &day_of_year, &year);
+        for (int i = 0; i < run_queue_len; i++) {
+            if (run_queue[i].kind == RUN_KIND_SCHEDULE) {
+                config_set_schedule_last_run(run_queue[i].id, day_of_year, year);
+            } else {
+                config_set_program_last_run(run_queue[i].id, day_of_year, year);
+            }
+        }
+        last_run_dirty = true;
+        run_queue_len = 0;
+    }
     if (current_status.active_zone > 0) {
         printf("Scheduler: Stopping zone %d\n", current_status.active_zone);
 
         // Log early stop with elapsed duration
-        int16_t elapsed_sec = (int16_t)((g_run_duration_mins - current_status.remaining_mins) * 60);
+        uint32_t elapsed_ms = to_ms_since_boot(get_absolute_time()) - g_run_start_ms;
+        uint32_t elapsed_s = elapsed_ms / 1000;
+        if (elapsed_s > (uint32_t)g_run_duration_mins * 60) elapsed_s = (uint32_t)g_run_duration_mins * 60;
+        int16_t elapsed_sec = (int16_t)elapsed_s;
         history_trigger_t trig = current_status.active_schedule_id > 0 ? HIST_SCHEDULE :
-                                 (current_status.active_program_id > 0 ? HIST_PROGRAM : HIST_MANUAL);
+                                 (was_program ? HIST_PROGRAM : HIST_MANUAL);
         history_log(current_status.active_zone, trig, elapsed_sec);
 
         zone_off(current_status.active_zone);
@@ -459,4 +572,68 @@ scheduler_status_t scheduler_get_status(void) {
 
 bool scheduler_is_freeze_active(void) {
     return g_freeze_active;
+}
+
+// True if the clock is valid and a schedule/program will (or may) start in
+// the next `minutes` minutes, or something is running or queued. Used to
+// avoid self-heal reboots right before a watering run.
+bool scheduler_run_expected_within(int minutes) {
+    if (scheduler_busy() || run_queue_len > 0) {
+        return true;
+    }
+    if (!ntp_synced) {
+        return false;
+    }
+
+    int hour, minute, day_of_week, day_of_year, year;
+    get_current_time(&hour, &minute, &day_of_week, &day_of_year, &year);
+    int now_min = hour * 60 + minute;
+
+    for (int i = 1; i <= MAX_SCHEDULES; i++) {
+        const schedule_config_t *s = config_get_schedule(i);
+        if (!s || s->zone_id == 0 || !s->enabled) {
+            continue;
+        }
+        if (s->type == SCHEDULE_TYPE_PERMANENT && !(s->day_mask & (1 << day_of_week))) {
+            continue;
+        }
+        int ahead = (s->hour * 60 + s->minute) - now_min;
+        if (ahead >= 0 && ahead <= minutes) {
+            return true;
+        }
+    }
+    for (int i = 1; i <= MAX_PROGRAMS; i++) {
+        const program_config_t *p = config_get_program(i);
+        if (!p || !p->enabled || p->step_count == 0) {
+            continue;
+        }
+        if (p->type == SCHEDULE_TYPE_PERMANENT && !(p->day_mask & (1 << day_of_week))) {
+            continue;
+        }
+        int ahead = (p->hour * 60 + p->minute) - now_min;
+        if (ahead >= 0 && ahead <= minutes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// For a weekly schedule/program being saved: if its start time has already
+// passed today, mark today as handled so the catch-up window doesn't start
+// it the moment it is saved. It runs from its next scheduled day.
+void scheduler_mark_passed_today(uint8_t type, uint8_t hour, uint8_t minute,
+                                 uint16_t *last_run_day, uint16_t *last_run_year) {
+    if (type != SCHEDULE_TYPE_PERMANENT || time(NULL) < 1000000000) {
+        return;
+    }
+    int now_hour, now_minute, day_of_week, day_of_year, year;
+    get_current_time(&now_hour, &now_minute, &day_of_week, &day_of_year, &year);
+    if (hour * 60 + minute <= now_hour * 60 + now_minute) {
+        *last_run_day = (uint16_t)day_of_year;
+        *last_run_year = (uint16_t)year;
+    }
+}
+
+int scheduler_queued_count(void) {
+    return run_queue_len;
 }

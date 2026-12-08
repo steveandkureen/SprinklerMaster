@@ -33,12 +33,12 @@
             <div class="space-y-4">
                 <div>
                     <label class="text-amber-200 text-sm block mb-1">New SSID</label>
-                    <input id="wifi-ssid" type="text" maxlength="32" autocomplete="off" placeholder="WiFi network name"
+                    <input id="wifi-ssid" type="text" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="WiFi network name"
                            class="w-full bg-white/10 border border-white/20 text-white px-4 py-2 rounded-lg focus:outline-none focus:border-amber-400">
                 </div>
                 <div>
                     <label class="text-amber-200 text-sm block mb-1">New Password</label>
-                    <input id="wifi-pass" type="password" maxlength="64" placeholder="WiFi password"
+                    <input id="wifi-pass" type="password" maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="WiFi password"
                            class="w-full bg-white/10 border border-white/20 text-white px-4 py-2 rounded-lg focus:outline-none focus:border-amber-400">
                 </div>
                 <button onclick="saveWifi()" id="btn-save"
@@ -78,11 +78,20 @@
         <!-- Clear WiFi / Enter Setup Mode -->
         <div class="bg-white/10 backdrop-blur-lg rounded-2xl shadow-2xl p-6 mb-6 border border-white/20">
             <h2 class="text-2xl font-semibold text-white mb-2">Setup Mode</h2>
-            <p class="text-amber-200 text-sm mb-4">Clear WiFi credentials and reboot into AP setup mode. You'll need to connect to the "SprinklerSetup" network to reconfigure.</p>
+            <p class="text-amber-200 text-sm mb-4">Clear WiFi credentials and reboot into AP setup mode. You'll need to connect to the "SprinklerSetup" network (password: sprinkler) to reconfigure.</p>
             <button onclick="clearWifi()" id="btn-clear"
                     class="w-full bg-red-500/20 hover:bg-red-500/30 border border-red-500/50 text-red-100 px-6 py-3 rounded-lg font-semibold transition-all">
                 Clear WiFi & Enter Setup Mode
             </button>
+        </div>
+
+        <!-- Health -->
+        <div class="bg-white/10 backdrop-blur-lg rounded-2xl shadow-2xl p-6 mb-6 border border-white/20">
+            <h2 class="text-2xl font-semibold text-white mb-2">System Health</h2>
+            <p class="text-amber-200 text-sm mb-4">Updated every 30 seconds. A climbing "Watchdog resets" count means something is hanging.</p>
+            <dl id="health" class="grid grid-cols-2 gap-x-4 gap-y-1 text-sm">
+                <dt class="text-amber-200">Loading...</dt><dd></dd>
+            </dl>
         </div>
 
         <!-- Reboot -->
@@ -180,6 +189,42 @@
                 showMsg('Rebooting...', false);
             });
         }
+
+        function fmtDuration(sec) {
+            var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+            return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + m + 'm';
+        }
+
+        function loadHealth() {
+            apiGet('/api/diag', function(ok, x) {
+                var el = document.getElementById('health');
+                if (!ok) { el.innerHTML = '<dt class="text-red-300">Unavailable</dt><dd></dd>'; return; }
+                var d;
+                try { d = JSON.parse(x.responseText); } catch (e) { return; }
+                var rows = [
+                    ['Uptime', fmtDuration(d.uptimeS)],
+                    ['Last restart', d.resetReason],
+                    ['Boots', d.bootCount],
+                    ['Watchdog resets', d.watchdogResets + (d.hangsSincePowerOn ? ' (last hang: ' + d.lastHangStage + ')' : '')],
+                    ['Chip temperature', d.chipTempC + ' \u00b0C (max ' + d.maxChipTempC + ')'],
+                    ['WiFi', d.wifi.apMode ? 'Setup mode' : (d.wifi.connected ? 'Connected, ' + d.wifi.rssi + ' dBm' : 'Down ' + fmtDuration(d.wifi.downS))],
+                    ['WiFi drops / reconnects', d.wifi.disconnects + ' / ' + d.wifi.reconnects],
+                    ['RTC', d.rtcAvailable ? 'OK' : 'Not available'],
+                    ['Clock', d.timeValid ? 'Set' : 'Not set'],
+                    ['Temp sensor', d.sensorOk ? 'OK' : 'No reading'],
+                    ['Queued runs', d.queuedRuns]
+                ];
+                if (d.lwip) rows.push(['Network memory', Math.round(d.lwip.memMax / 1024) + ' KB peak, ' + d.lwip.memErr + ' failures']);
+                el.innerHTML = '';
+                rows.forEach(function(r) {
+                    var dt = document.createElement('dt'); dt.className = 'text-amber-200'; dt.textContent = r[0];
+                    var dd = document.createElement('dd'); dd.className = 'text-white'; dd.textContent = r[1];
+                    el.appendChild(dt); el.appendChild(dd);
+                });
+            });
+        }
+        loadHealth();
+        setInterval(loadHealth, 30000);
 
         // Pre-select current timezone in dropdown on page load
         (function() {

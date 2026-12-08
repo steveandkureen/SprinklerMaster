@@ -7,7 +7,9 @@
 #include "zones.h"
 #include "scheduler.h"
 #include "ds3231.h"
+#include "fault_tolerance.h"
 #include "lwip/apps/httpd.h"
+#include "lwip/stats.h"
 #include "lwip/apps/mdns.h"
 #include "lwip/apps/sntp.h"
 #include "lwip/ip4_addr.h"
@@ -22,29 +24,24 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <time.h>
 
 char *ip4_addr = NULL;
 static bool g_ap_mode = false;
 static volatile bool g_reboot_pending = false;
+static reboot_reason_t g_reboot_reason = REBOOT_NONE;
 
-// Helper: URL decode a string in place
-static void url_decode(char *str) {
-    char *src = str;
-    char *dst = str;
-    while (*src) {
-        if (*src == '%' && src[1] && src[2]) {
-            char hex[3] = {src[1], src[2], 0};
-            *dst++ = (char)strtol(hex, NULL, 16);
-            src += 3;
-        } else if (*src == '+') {
-            *dst++ = ' ';
-            src++;
-        } else {
-            *dst++ = *src++;
-        }
+// Setup access point (used when no WiFi is configured or the saved network
+// can't be reached at boot). WPA2 so neighbours can't take over the valves.
+#define AP_SSID     "SprinklerSetup"
+#define AP_PASSWORD "sprinkler"
+
+static void request_reboot(reboot_reason_t reason) {
+    if (!g_reboot_pending) {
+        g_reboot_reason = reason;
+        g_reboot_pending = true;
     }
-    *dst = '\0';
 }
 
 // Helper: Find parameter value by name
@@ -57,6 +54,129 @@ static const char *find_param(int numParams, char *params[], char *values[], con
     return NULL;
 }
 
+// Helper: URL-decode `in` into `out` (size outsz). Decoding happens before
+// any truncation, so an escaped character is never cut in half. Returns
+// false if the decoded value didn't fit.
+static bool decode_param(const char *in, char *out, size_t outsz) {
+    size_t o = 0;
+    while (*in) {
+        char c;
+        if (*in == '%' && isxdigit((unsigned char)in[1]) && isxdigit((unsigned char)in[2])) {
+            char hex[3] = {in[1], in[2], 0};
+            c = (char)strtol(hex, NULL, 16);
+            in += 3;
+        } else if (*in == '+') {
+            c = ' ';
+            in++;
+        } else {
+            c = *in++;
+        }
+        if (o + 1 >= outsz) {
+            out[o] = '\0';
+            return false;
+        }
+        out[o++] = c;
+    }
+    out[o] = '\0';
+    return true;
+}
+
+// Helper: copy a name, dropping control characters (and truncating to fit)
+static void sanitize_name(const char *in, char *out, size_t outsz) {
+    size_t o = 0;
+    for (; *in && o + 1 < outsz; in++) {
+        if ((unsigned char)*in >= 0x20 && *in != 0x7F) {
+            out[o++] = *in;
+        }
+    }
+    out[o] = '\0';
+}
+
+// Helper: parse a whole decimal integer and range-check it
+static bool parse_int(const char *str, long min, long max, long *out) {
+    if (!str || !*str) {
+        return false;
+    }
+    char *end;
+    long v = strtol(str, &end, 10);
+    if (*end != '\0' || v < min || v > max) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+// Helper: parse an optional integer parameter, using `def` when absent.
+// Returns false if present but invalid.
+static bool param_int(int numParams, char *params[], char *values[], const char *name,
+                      long min, long max, long def, long *out) {
+    const char *v = find_param(numParams, params, values, name);
+    if (!v) {
+        *out = def;
+        return true;
+    }
+    return parse_int(v, min, max, out);
+}
+
+// Helper: write `in` as the inside of a JSON string (escapes " \ and
+// control characters). Returns bytes written (always NUL-terminated).
+static int json_escape(char *out, int outlen, const char *in) {
+    int o = 0;
+    if (outlen <= 0) {
+        return 0;
+    }
+    for (; *in; in++) {
+        unsigned char c = (unsigned char)*in;
+        char tmp[8];
+        const char *rep = NULL;
+        if (c == '"') rep = "\\\"";
+        else if (c == '\\') rep = "\\\\";
+        else if (c < 0x20) { snprintf(tmp, sizeof(tmp), "\\u%04x", c); rep = tmp; }
+        int need = rep ? (int)strlen(rep) : 1;
+        if (o + need >= outlen) {
+            break;
+        }
+        if (rep) {
+            memcpy(out + o, rep, need);
+        } else {
+            out[o] = (char)c;
+        }
+        o += need;
+    }
+    out[o] = '\0';
+    return o;
+}
+
+// Helper: write `in` escaped for HTML text. Returns bytes written.
+static int html_escape(char *out, int outlen, const char *in) {
+    int o = 0;
+    if (outlen <= 0) {
+        return 0;
+    }
+    for (; *in; in++) {
+        const char *rep = NULL;
+        switch (*in) {
+        case '<': rep = "&lt;"; break;
+        case '>': rep = "&gt;"; break;
+        case '&': rep = "&amp;"; break;
+        case '"': rep = "&quot;"; break;
+        case '\'': rep = "&#39;"; break;
+        }
+        int need = rep ? (int)strlen(rep) : 1;
+        if (o + need >= outlen) {
+            break;
+        }
+        if (rep) {
+            memcpy(out + o, rep, need);
+        } else {
+            out[o] = *in;
+        }
+        o += need;
+    }
+    out[o] = '\0';
+    return o;
+}
+
 // ---------------------------------------------------------------------------
 // WiFi health / reconnect
 //
@@ -66,10 +186,12 @@ static const char *find_param(int numParams, char *params[], char *values[], con
 // driven from network_poll() on every main-loop iteration.
 // ---------------------------------------------------------------------------
 
-#define WIFI_CHECK_INTERVAL_MS     30000            // How often to check the link
-#define WIFI_CONNECT_TIMEOUT_MS    30000            // Give up on one attempt after this
-#define WIFI_SELF_HEAL_REBOOT_MS   (15UL * 60 * 1000) // Down this long -> reboot
-#define AP_FALLBACK_RETRY_MS       (10UL * 60 * 1000) // In AP fallback, retry STA after this
+#define WIFI_CHECK_INTERVAL_MS     30000              // How often to check the link
+#define WIFI_CONNECT_TIMEOUT_MS    30000              // Give up on one attempt after this
+#define WIFI_SELF_HEAL_BASE_MS     (15UL * 60 * 1000) // Down this long -> reboot (doubles each time)
+#define AP_FALLBACK_BASE_MS        (10UL * 60 * 1000) // AP fallback -> retry STA (doubles each time)
+#define NET_REBOOT_MAX_DELAY_MS    (4UL * 60 * 60 * 1000) // Backoff cap
+#define REBOOT_GUARD_MINUTES       15                 // Never reboot this close to a run
 
 typedef enum {
     WIFI_STATE_IDLE = 0,     // Connected, or waiting for next check
@@ -83,9 +205,29 @@ static uint32_t g_wifi_down_since_ms = 0;   // 0 = link is up
 static bool g_ap_fallback = false;          // AP mode because STA failed (creds exist)
 static uint32_t g_ap_start_ms = 0;
 static bool g_wifi_creds_changed = false;   // User saved new creds in AP mode
+static bool g_mdns_started = false;
+static bool g_reboot_deferred_logged = false;
+
+// Diagnostics
+static uint32_t g_wifi_disconnects = 0;
+static uint32_t g_wifi_reconnects = 0;
+static uint32_t g_link_up_since_ms = 0;
 
 // Static IP string buffer (ip4addr_ntoa uses a shared static buffer)
 static char g_ip_str[16] = "";
+
+// Reboot delay for the n-th consecutive network-recovery reboot:
+// base, 2x base, 4x base, ... capped at NET_REBOOT_MAX_DELAY_MS. With the
+// router switched off for a long time this settles at one reboot every few
+// hours instead of one every 10-15 minutes.
+static uint32_t net_reboot_delay_ms(uint32_t base_ms) {
+    uint32_t n = fault_tolerance_get_net_reboot_count();
+    uint32_t delay = base_ms;
+    while (n-- > 0 && delay < NET_REBOOT_MAX_DELAY_MS) {
+        delay *= 2;
+    }
+    return delay > NET_REBOOT_MAX_DELAY_MS ? NET_REBOOT_MAX_DELAY_MS : delay;
+}
 
 // Check if WiFi is connected AND has an IP address
 static bool wifi_is_connected(void) {
@@ -108,10 +250,23 @@ static void wifi_disable_power_save(void) {
     cyw43_wifi_pm(&cyw43_state, cyw43_pm_value(CYW43_NO_POWERSAVE_MODE, 20, 1, 1, 1));
 }
 
+// Called whenever the station link comes up (boot or reconnect)
+static void wifi_link_came_up(void) {
+    g_wifi_down_since_ms = 0;
+    g_link_up_since_ms = to_ms_since_boot(get_absolute_time());
+    g_reboot_deferred_logged = false;
+    fault_tolerance_clear_net_reboot_count();  // Backoff starts over
+    wifi_disable_power_save();
+    wifi_update_ip();
+}
+
 // Start an asynchronous reconnect attempt
 static void wifi_start_reconnect(uint32_t now_ms) {
     printf("Network: Attempting WiFi reconnection...\n");
     lcd_display_set_status("WiFi Reconnect");
+
+    // Drop any half-open association first so the join starts clean
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
 
     int err = cyw43_arch_wifi_connect_async(config_get_ssid(), config_get_password(),
                                             CYW43_AUTH_WPA2_AES_PSK);
@@ -122,6 +277,40 @@ static void wifi_start_reconnect(uint32_t now_ms) {
     }
     g_wifi_state = WIFI_STATE_CONNECTING;
     g_wifi_connect_start_ms = now_ms;
+}
+
+// Join the saved network at boot without blocking the watchdog: poll the
+// driver and feed the (boot) watchdog until joined, failed or timed out.
+static bool wifi_connect_boot(const char *ssid, const char *password) {
+    int err = cyw43_arch_wifi_connect_async(ssid, password, CYW43_AUTH_WPA2_AES_PSK);
+    if (err) {
+        printf("Network: connect start failed (error %d)\n", err);
+        return false;
+    }
+
+    uint32_t start_ms = to_ms_since_boot(get_absolute_time());
+    int last_status = CYW43_LINK_DOWN;
+    while ((to_ms_since_boot(get_absolute_time()) - start_ms) < WIFI_CONNECT_TIMEOUT_MS) {
+        cyw43_arch_poll();
+        watchdog_update();
+
+        int status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+        if (status != last_status) {
+            printf("Network: link status %d\n", status);
+            last_status = status;
+        }
+        if (status == CYW43_LINK_UP) {
+            return true;
+        }
+        if (status == CYW43_LINK_NONET) {
+            // Network not found yet (e.g. router still booting) - keep trying
+            cyw43_arch_wifi_connect_async(ssid, password, CYW43_AUTH_WPA2_AES_PSK);
+        } else if (status == CYW43_LINK_BADAUTH || status == CYW43_LINK_FAIL) {
+            return false;
+        }
+        cyw43_arch_wait_for_work_until(make_timeout_time_ms(10));
+    }
+    return false;
 }
 
 static const char *cgi_handler_default(int index, int numParams, char *params[],
@@ -160,11 +349,10 @@ static const char *cgi_handler_zones_save(int index, int numParams, char *params
         const char *enabled_val = find_param(numParams, params, value, enabled_param);
 
         if (name_val) {
-            // URL decode the name (modifies in place, need a copy)
+            char raw_name[MAX_ZONE_NAME_LEN + 1];
             char decoded_name[MAX_ZONE_NAME_LEN + 1];
-            strncpy(decoded_name, name_val, MAX_ZONE_NAME_LEN);
-            decoded_name[MAX_ZONE_NAME_LEN] = '\0';
-            url_decode(decoded_name);
+            decode_param(name_val, raw_name, sizeof(raw_name));  // truncates if too long
+            sanitize_name(raw_name, decoded_name, sizeof(decoded_name));
 
             // Get current zone config to preserve GPIO pin
             const zone_config_t *current = config_get_zone(zone_id);
@@ -212,31 +400,53 @@ static const char *cgi_handler_schedules_save(int index, int numParams, char *pa
     const char *dur_val = find_param(numParams, params, value, "dur");
     const char *en_val = find_param(numParams, params, value, "en");
 
-    if (!id_val || !zone_val) {
-        printf("Missing required params\n");
+    (void)zone_val; (void)type_val; (void)days_val; (void)hour_val;
+    (void)min_val; (void)dur_val; (void)en_val;
+
+    long schedule_id, zone, type, days, hour, minute, dur;
+    if (!parse_int(id_val, 1, MAX_SCHEDULES, &schedule_id) ||
+        !parse_int(zone_val, 1, MAX_ZONES, &zone) ||
+        !param_int(numParams, params, value, "type", SCHEDULE_TYPE_PERMANENT, SCHEDULE_TYPE_MANUAL, SCHEDULE_TYPE_PERMANENT, &type) ||
+        !param_int(numParams, params, value, "hour", 0, 23, 0, &hour) ||
+        !param_int(numParams, params, value, "min", 0, 59, 0, &minute) ||
+        !param_int(numParams, params, value, "dur", 1, 240, 10, &dur) ||
+        !param_int(numParams, params, value, "days", 0, 255, 0, &days)) {
+        printf("Schedule save: missing or out-of-range parameter\n");
         return "/api/error.json";
     }
-
-    int schedule_id = atoi(id_val);
-    if (schedule_id < 1 || schedule_id > MAX_SCHEDULES) {
-        printf("Invalid schedule id: %d\n", schedule_id);
+    if (type == SCHEDULE_TYPE_PERMANENT && (days < 1 || days > 127)) {
+        printf("Schedule save: weekly schedule needs at least one day\n");
+        return "/api/error.json";
+    }
+    if (type == SCHEDULE_TYPE_INTERVAL && days < 1) {
+        printf("Schedule save: interval must be at least 1 day\n");
         return "/api/error.json";
     }
 
     schedule_config_t sched = {0};
-    sched.zone_id = (uint8_t)atoi(zone_val);
-    sched.type = type_val ? (uint8_t)atoi(type_val) : 0;
-    sched.day_mask = days_val ? (uint8_t)atoi(days_val) : 0;
-    sched.hour = hour_val ? (uint8_t)atoi(hour_val) : 0;
-    sched.minute = min_val ? (uint8_t)atoi(min_val) : 0;
-    sched.duration_mins = dur_val ? (uint16_t)atoi(dur_val) : 0;
+    sched.zone_id = (uint8_t)zone;
+    sched.type = (uint8_t)type;
+    sched.day_mask = (uint8_t)days;
+    sched.hour = (uint8_t)hour;
+    sched.minute = (uint8_t)minute;
+    sched.duration_mins = (uint16_t)dur;
     sched.enabled = en_val ? (en_val[0] == '1' || en_val[0] == 't') : 1;
 
+    // Keep the last-run date when editing, so an interval schedule keeps its
+    // cadence and a weekly one that already ran today doesn't run again
+    const schedule_config_t *existing = config_get_schedule((uint8_t)schedule_id);
+    if (existing && existing->zone_id != 0) {
+        sched.last_run_day = existing->last_run_day;
+        sched.last_run_year = existing->last_run_year;
+    }
+    scheduler_mark_passed_today(sched.type, sched.hour, sched.minute,
+                                &sched.last_run_day, &sched.last_run_year);
+
     printf("Schedule %d: zone=%d, type=%d, days=0x%02X, time=%02d:%02d, dur=%d, en=%d\n",
-           schedule_id, sched.zone_id, sched.type, sched.day_mask,
+           (int)schedule_id, sched.zone_id, sched.type, sched.day_mask,
            sched.hour, sched.minute, sched.duration_mins, sched.enabled);
 
-    config_set_schedule(schedule_id, &sched);
+    config_set_schedule((uint8_t)schedule_id, &sched);
 
     if (config_save()) {
         printf("Schedule saved to flash\n");
@@ -282,12 +492,21 @@ static const char *cgi_handler_zone_on(int index, int numParams, char *params[],
         return "/api/error.json";
     }
 
-    int zone_id = atoi(id_val);
-    uint16_t duration = dur_val ? (uint16_t)atoi(dur_val) : 10;  // Default 10 minutes
+    (void)dur_val;
+    long zone_id, duration;
+    if (!parse_int(id_val, 1, MAX_ZONES, &zone_id) ||
+        !param_int(numParams, params, value, "dur", 1, 240, 10, &duration)) {
+        printf("Zone on: invalid zone or duration\n");
+        return "/api/error.json";
+    }
+    const zone_config_t *zc = config_get_zone((uint8_t)zone_id);
+    if (!zc || !zc->enabled) {
+        printf("Zone on: zone %ld is disabled\n", zone_id);
+        return "/api/error.json";
+    }
 
-    // Send command to Core 0 via FIFO
     net_cmd_push(NET_MAKE_ZONE_ON(zone_id, duration));
-    printf("Zone %d start command sent (%d minutes)\n", zone_id, duration);
+    printf("Zone %ld start command sent (%ld minutes)\n", zone_id, duration);
     return "/api/success.json";
 }
 
@@ -295,7 +514,6 @@ static const char *cgi_handler_zone_off(int index, int numParams, char *params[]
                                         char *value[]) {
     printf("zone off API called\n");
 
-    // Send stop command to Core 0 via FIFO
     net_cmd_push(NET_CMD_ZONE_OFF);
     printf("Zone stop command sent\n");
     return "/api/success.json";
@@ -304,6 +522,11 @@ static const char *cgi_handler_zone_off(int index, int numParams, char *params[]
 static const char *cgi_handler_zone_status(int index, int numParams, char *params[],
                                            char *value[]) {
     return "/api/zone_status.json";
+}
+
+static const char *cgi_handler_diag(int index, int numParams, char *params[],
+                                    char *value[]) {
+    return "/api/diag.json";
 }
 
 static const char *cgi_handler_time(int index, int numParams, char *params[],
@@ -334,28 +557,42 @@ static const char *cgi_handler_programs_save(int index, int numParams, char *par
         return "/api/error.json";
     }
 
-    int program_id = atoi(id_val);
-    if (program_id < 1 || program_id > MAX_PROGRAMS) {
-        printf("Invalid program id: %d\n", program_id);
+    (void)type_val; (void)days_val; (void)hour_val; (void)min_val;
+    long program_id, type, days, hour, minute;
+    if (!parse_int(id_val, 1, MAX_PROGRAMS, &program_id) ||
+        !param_int(numParams, params, value, "type", SCHEDULE_TYPE_PERMANENT, SCHEDULE_TYPE_MANUAL, SCHEDULE_TYPE_PERMANENT, &type) ||
+        !param_int(numParams, params, value, "hour", 0, 23, 0, &hour) ||
+        !param_int(numParams, params, value, "min", 0, 59, 0, &minute) ||
+        !param_int(numParams, params, value, "days", 0, 255, 0, &days)) {
+        printf("Program save: missing or out-of-range parameter\n");
+        return "/api/error.json";
+    }
+    if (type == SCHEDULE_TYPE_INTERVAL && days < 1) {
+        printf("Program save: interval must be at least 1 day\n");
+        return "/api/error.json";
+    }
+    if (type == SCHEDULE_TYPE_PERMANENT && days > 127) {
+        printf("Program save: invalid day mask\n");
         return "/api/error.json";
     }
 
     program_config_t prog = {0};
 
     if (name_val) {
-        char decoded_name[MAX_PROGRAM_NAME_LEN + 1];
-        strncpy(decoded_name, name_val, MAX_PROGRAM_NAME_LEN);
-        decoded_name[MAX_PROGRAM_NAME_LEN] = '\0';
-        url_decode(decoded_name);
-        strncpy(prog.name, decoded_name, MAX_PROGRAM_NAME_LEN);
-        prog.name[MAX_PROGRAM_NAME_LEN] = '\0';
+        char raw_name[MAX_PROGRAM_NAME_LEN + 1];
+        decode_param(name_val, raw_name, sizeof(raw_name));  // truncates if too long
+        sanitize_name(raw_name, prog.name, sizeof(prog.name));
+    }
+    if (prog.name[0] == '\0') {
+        // An empty name hides the program from the UI; give it one
+        snprintf(prog.name, sizeof(prog.name), "Program %ld", program_id);
     }
 
     prog.enabled = en_val ? (en_val[0] == '1' || en_val[0] == 't') : 1;
-    prog.type = type_val ? (uint8_t)atoi(type_val) : 0;
-    prog.day_mask = days_val ? (uint8_t)atoi(days_val) : 0;
-    prog.hour = hour_val ? (uint8_t)atoi(hour_val) : 0;
-    prog.minute = min_val ? (uint8_t)atoi(min_val) : 0;
+    prog.type = (uint8_t)type;
+    prog.day_mask = (uint8_t)days;
+    prog.hour = (uint8_t)hour;
+    prog.minute = (uint8_t)minute;
 
     // Parse steps: s1z/s1d through s8z/s8d
     prog.step_count = 0;
@@ -368,28 +605,31 @@ static const char *cgi_handler_programs_save(int index, int numParams, char *par
         const char *sd = find_param(numParams, params, value, dur_param);
 
         if (sz && sd) {
-            uint8_t zone_id = (uint8_t)atoi(sz);
-            uint16_t dur = (uint16_t)atoi(sd);
-            if (zone_id > 0 && zone_id <= MAX_ZONES && dur > 0) {
-                prog.steps[prog.step_count].zone_id = zone_id;
-                prog.steps[prog.step_count].duration_mins = dur;
-                prog.step_count++;
+            long zone_id, dur;
+            if (!parse_int(sz, 1, MAX_ZONES, &zone_id) || !parse_int(sd, 1, 240, &dur)) {
+                printf("Program save: step %d has an invalid zone or duration\n", s);
+                return "/api/error.json";
             }
+            prog.steps[prog.step_count].zone_id = (uint8_t)zone_id;
+            prog.steps[prog.step_count].duration_mins = (uint16_t)dur;
+            prog.step_count++;
         }
     }
 
     // Preserve last_run from existing config
-    const program_config_t *existing = config_get_program(program_id);
+    const program_config_t *existing = config_get_program((uint8_t)program_id);
     if (existing) {
         prog.last_run_day = existing->last_run_day;
         prog.last_run_year = existing->last_run_year;
     }
+    scheduler_mark_passed_today(prog.type, prog.hour, prog.minute,
+                                &prog.last_run_day, &prog.last_run_year);
 
     printf("Program %d: name='%s', type=%d, days=%d, time=%02d:%02d, steps=%d, en=%d\n",
-           program_id, prog.name, prog.type, prog.day_mask,
+           (int)program_id, prog.name, prog.type, prog.day_mask,
            prog.hour, prog.minute, prog.step_count, prog.enabled);
 
-    config_set_program(program_id, &prog);
+    config_set_program((uint8_t)program_id, &prog);
 
     if (config_save()) {
         printf("Program saved to flash\n");
@@ -454,19 +694,24 @@ static const char *cgi_handler_wifi_save(int index, int numParams, char *params[
         return "/api/error.json";
     }
 
-    // URL decode the values
     char decoded_ssid[MAX_SSID_LEN + 1];
-    strncpy(decoded_ssid, ssid_val, MAX_SSID_LEN);
-    decoded_ssid[MAX_SSID_LEN] = '\0';
-    url_decode(decoded_ssid);
+    if (!decode_param(ssid_val, decoded_ssid, sizeof(decoded_ssid)) || decoded_ssid[0] == '\0') {
+        printf("WiFi save: SSID empty or longer than %d characters\n", MAX_SSID_LEN);
+        return "/api/error.json";
+    }
 
     char decoded_pass[MAX_PASSWORD_LEN + 1];
-    if (pass_val) {
-        strncpy(decoded_pass, pass_val, MAX_PASSWORD_LEN);
-        decoded_pass[MAX_PASSWORD_LEN] = '\0';
-        url_decode(decoded_pass);
-    } else {
-        decoded_pass[0] = '\0';
+    decoded_pass[0] = '\0';
+    if (pass_val && !decode_param(pass_val, decoded_pass, sizeof(decoded_pass))) {
+        printf("WiFi save: password longer than %d characters\n", MAX_PASSWORD_LEN);
+        return "/api/error.json";
+    }
+    // WPA2 passwords are 8-63 characters (or 64 hex digits). Anything else
+    // can never connect and would leave the unit stuck in setup mode.
+    size_t plen = strlen(decoded_pass);
+    if (plen > 0 && plen < 8) {
+        printf("WiFi save: password too short for WPA2\n");
+        return "/api/error.json";
     }
 
     printf("WiFi save: SSID='%s'\n", decoded_ssid);
@@ -504,9 +749,15 @@ static const char *cgi_handler_timezone_save(int index, int numParams, char *par
     }
 
     char decoded_tz[MAX_TIMEZONE_LEN + 1];
-    strncpy(decoded_tz, tz_val, MAX_TIMEZONE_LEN);
-    decoded_tz[MAX_TIMEZONE_LEN] = '\0';
-    url_decode(decoded_tz);
+    if (!decode_param(tz_val, decoded_tz, sizeof(decoded_tz))) {
+        return "/api/error.json";
+    }
+    for (const char *c = decoded_tz; *c; c++) {
+        if (*c <= 0x20 || *c >= 0x7F) {  // POSIX TZ strings are printable, no spaces
+            printf("Timezone save: invalid character\n");
+            return "/api/error.json";
+        }
+    }
 
     printf("Timezone: '%s'\n", decoded_tz);
     config_set_timezone(decoded_tz);
@@ -524,7 +775,7 @@ static const char *cgi_handler_timezone_save(int index, int numParams, char *par
 static const char *cgi_handler_wifi_reboot(int index, int numParams, char *params[],
                                             char *value[]) {
     printf("wifi reboot API called — rebooting soon\n");
-    g_reboot_pending = true;
+    request_reboot(REBOOT_WEB_UI);
     return "/api/success.json";
 }
 
@@ -547,7 +798,8 @@ static tCGI cgi_handlers[] = {{"/", cgi_handler_default},
                               {"/api/wifi/save", cgi_handler_wifi_save},
                               {"/api/wifi/clear", cgi_handler_wifi_clear},
                               {"/api/wifi/reboot", cgi_handler_wifi_reboot},
-                              {"/api/timezone/save", cgi_handler_timezone_save}};
+                              {"/api/timezone/save", cgi_handler_timezone_save},
+                              {"/api/diag", cgi_handler_diag}};
 
 // SSI tags - indices: 0=ip4_addr, 1=temp, 2=hum, 3=upd, 4-27=zone data, 28=scheds, 29=activez
 static const char *ssi_tags[] = {
@@ -588,8 +840,71 @@ static const char *ssi_tags[] = {
     // Watering history JSON array
     "hist",
     // Freeze protection active (true/false)
-    "freeze"
+    "freeze",
+    // Health / diagnostics JSON object
+    "diag"
 };
+
+// Append formatted text to an SSI buffer without ever running past its end
+#define SSI_APPEND(...) do { \
+        if (remaining > 1) { \
+            int _n = snprintf(p, remaining, __VA_ARGS__); \
+            if (_n < 0) _n = 0; \
+            if (_n >= remaining) _n = remaining - 1; \
+            p += _n; remaining -= _n; \
+        } \
+    } while (0)
+
+// Health / diagnostics JSON (for /api/diag and the Settings page)
+static int diag_json(char *insert, int insertlen) {
+    char *p = insert;
+    int remaining = insertlen;
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    uint64_t uptime_s = time_us_64() / 1000000ULL;
+
+    int32_t rssi = 0;
+    bool sta_up = !g_ap_mode && wifi_is_connected();
+    if (sta_up) {
+        cyw43_wifi_get_rssi(&cyw43_state, &rssi);
+    }
+    char reason[48];
+    json_escape(reason, sizeof(reason), fault_tolerance_reset_reason_str());
+
+    int temp10 = (int)(fault_tolerance_chip_temp_c() * 10.0f);
+    int max10 = (int)(fault_tolerance_max_chip_temp_c() * 10.0f);
+
+    SSI_APPEND("{\"uptimeS\":%llu,\"resetReason\":\"%s\",\"bootCount\":%lu,"
+               "\"watchdogResets\":%lu,\"hangsSincePowerOn\":%lu,\"lastHangStage\":\"%s\",",
+               (unsigned long long)uptime_s, reason,
+               (unsigned long)config_get_boot_count(),
+               (unsigned long)config_get_watchdog_reset_count(),
+               (unsigned long)fault_tolerance_hangs_since_power_on(),
+               fault_tolerance_stage_str(fault_tolerance_last_hang_stage()));
+    SSI_APPEND("\"chipTempC\":%d.%d,\"maxChipTempC\":%d.%d,\"stackFreeMinB\":%lu,",
+               temp10 / 10, abs(temp10 % 10), max10 / 10, abs(max10 % 10),
+               (unsigned long)fault_tolerance_stack_free_min());
+    SSI_APPEND("\"wifi\":{\"apMode\":%s,\"connected\":%s,\"rssi\":%ld,\"disconnects\":%lu,"
+               "\"reconnects\":%lu,\"linkUpS\":%lu,\"downS\":%lu,\"netRebootCount\":%lu},",
+               g_ap_mode ? "true" : "false", sta_up ? "true" : "false", (long)rssi,
+               (unsigned long)g_wifi_disconnects, (unsigned long)g_wifi_reconnects,
+               (unsigned long)(g_link_up_since_ms ? (now_ms - g_link_up_since_ms) / 1000 : 0),
+               (unsigned long)(g_wifi_down_since_ms ? (now_ms - g_wifi_down_since_ms) / 1000 : 0),
+               (unsigned long)fault_tolerance_get_net_reboot_count());
+#if MEM_STATS && MEMP_STATS
+    SSI_APPEND("\"lwip\":{\"memUsed\":%lu,\"memMax\":%lu,\"memAvail\":%lu,\"memErr\":%lu,"
+               "\"tcpPcbErr\":%lu,\"pbufPoolErr\":%lu},",
+               (unsigned long)lwip_stats.mem.used, (unsigned long)lwip_stats.mem.max,
+               (unsigned long)lwip_stats.mem.avail, (unsigned long)lwip_stats.mem.err,
+               (unsigned long)lwip_stats.memp[MEMP_TCP_PCB]->err,
+               (unsigned long)lwip_stats.memp[MEMP_PBUF_POOL]->err);
+#endif
+    SSI_APPEND("\"rtcAvailable\":%s,\"timeValid\":%s,\"sensorOk\":%s,\"queuedRuns\":%d}",
+               ds3231_is_available() ? "true" : "false",
+               time(NULL) >= 1000000000 ? "true" : "false",
+               g_sensor_data.valid ? "true" : "false",
+               scheduler_queued_count());
+    return (int)(p - insert);
+}
 
 // SSI handler
 static u16_t ssi_handler(int index, char *insert, int insertlen) {
@@ -623,28 +938,24 @@ static u16_t ssi_handler(int index, char *insert, int insertlen) {
     {
         char *p = insert;
         int remaining = insertlen;
-        int n;
 
-        n = snprintf(p, remaining, "[");
-        p += n; remaining -= n;
+        SSI_APPEND("[");
 
         bool first = true;
         for (int i = 1; i <= MAX_SCHEDULES && remaining > 150; i++) {
             const schedule_config_t *sched = config_get_schedule(i);
             if (sched && sched->zone_id > 0) {
-                n = snprintf(p, remaining, "%s{\"id\":%d,\"zone\":%d,\"type\":%d,\"days\":%d,\"hour\":%d,\"minute\":%d,\"duration\":%d,\"enabled\":%s,\"lastDay\":%d,\"lastYear\":%d}",
+                SSI_APPEND("%s{\"id\":%d,\"zone\":%d,\"type\":%d,\"days\":%d,\"hour\":%d,\"minute\":%d,\"duration\":%d,\"enabled\":%s,\"lastDay\":%d,\"lastYear\":%d}",
                              first ? "" : ",",
                              i, sched->zone_id, sched->type, sched->day_mask,
                              sched->hour, sched->minute, sched->duration_mins,
                              sched->enabled ? "true" : "false",
                              sched->last_run_day, sched->last_run_year);
-                p += n; remaining -= n;
                 first = false;
             }
         }
 
-        n = snprintf(p, remaining, "]");
-        p += n;
+        SSI_APPEND("]");
         printed = p - insert;
     } break;
     case 29: // activez - currently active zone
@@ -675,37 +986,33 @@ static u16_t ssi_handler(int index, char *insert, int insertlen) {
     {
         char *p = insert;
         int remaining = insertlen;
-        int n;
 
-        n = snprintf(p, remaining, "[");
-        p += n; remaining -= n;
+        SSI_APPEND("[");
 
         bool first_prog = true;
-        for (int i = 1; i <= MAX_PROGRAMS && remaining > 200; i++) {
+        for (int i = 1; i <= MAX_PROGRAMS && remaining > 300; i++) {
             const program_config_t *prog = config_get_program(i);
             if (prog && prog->name[0] != '\0') {
-                n = snprintf(p, remaining, "%s{\"id\":%d,\"name\":\"%s\",\"enabled\":%s,\"type\":%d,\"days\":%d,\"hour\":%d,\"minute\":%d,\"stepCount\":%d,\"lastDay\":%d,\"lastYear\":%d,\"steps\":[",
+                char esc_name[MAX_PROGRAM_NAME_LEN * 6 + 1];
+                json_escape(esc_name, sizeof(esc_name), prog->name);
+                SSI_APPEND("%s{\"id\":%d,\"name\":\"%s\",\"enabled\":%s,\"type\":%d,\"days\":%d,\"hour\":%d,\"minute\":%d,\"stepCount\":%d,\"lastDay\":%d,\"lastYear\":%d,\"steps\":[",
                              first_prog ? "" : ",",
-                             i, prog->name, prog->enabled ? "true" : "false",
+                             i, esc_name, prog->enabled ? "true" : "false",
                              prog->type, prog->day_mask, prog->hour, prog->minute,
                              prog->step_count, prog->last_run_day, prog->last_run_year);
-                p += n; remaining -= n;
 
-                for (int s = 0; s < prog->step_count && remaining > 40; s++) {
-                    n = snprintf(p, remaining, "%s{\"zone\":%d,\"duration\":%d}",
-                                 s > 0 ? "," : "",
-                                 prog->steps[s].zone_id, prog->steps[s].duration_mins);
-                    p += n; remaining -= n;
+                for (int s = 0; s < prog->step_count && s < MAX_PROGRAM_STEPS; s++) {
+                    SSI_APPEND("%s{\"zone\":%d,\"duration\":%d}",
+                               s > 0 ? "," : "",
+                               prog->steps[s].zone_id, prog->steps[s].duration_mins);
                 }
 
-                n = snprintf(p, remaining, "]}");
-                p += n; remaining -= n;
+                SSI_APPEND("]}");
                 first_prog = false;
             }
         }
 
-        n = snprintf(p, remaining, "]");
-        p += n;
+        SSI_APPEND("]");
         printed = p - insert;
     } break;
     case 34: // prgact - active program ID
@@ -726,17 +1033,20 @@ static u16_t ssi_handler(int index, char *insert, int insertlen) {
     case 37: // battok - DS3231 battery status
         printed = snprintf(insert, insertlen, "%s", ds3231_battery_ok() ? "true" : "false");
         break;
-    case 38: // wfssid - current WiFi SSID
-        printed = snprintf(insert, insertlen, "%s", config_get_ssid());
+    case 38: // wfssid - current WiFi SSID (shown in an HTML page)
+        printed = html_escape(insert, insertlen, config_get_ssid());
         break;
-    case 39: // tz - current timezone
-        printed = snprintf(insert, insertlen, "%s", config_get_timezone());
+    case 39: // tz - current timezone (shown in an HTML page)
+        printed = html_escape(insert, insertlen, config_get_timezone());
         break;
     case 40: // hist - watering history JSON array
         printed = history_get_json(insert, insertlen);
         break;
     case 41: // freeze - freeze protection active
         printed = snprintf(insert, insertlen, "%s", scheduler_is_freeze_active() ? "true" : "false");
+        break;
+    case 42: // diag - health JSON object
+        printed = diag_json(insert, insertlen);
         break;
     default:
         // Zone data: indices 4-27 (8 zones * 3 fields each)
@@ -746,8 +1056,8 @@ static u16_t ssi_handler(int index, char *insert, int insertlen) {
             const zone_config_t *zone = config_get_zone(zone_index + 1);
             if (zone) {
                 switch (field) {
-                case 0: // name
-                    printed = snprintf(insert, insertlen, "%s", zone->name);
+                case 0: // name (inside a JSON string in zones.json)
+                    printed = json_escape(insert, insertlen, zone->name);
                     break;
                 case 1: // pin
                     printed = snprintf(insert, insertlen, "%d", zone->gpio_pin);
@@ -797,13 +1107,13 @@ static dhcp_config_t dhcp_config = {
 
 // Initialize AP mode for WiFi setup
 static bool network_init_ap(void) {
-    printf("Network: No WiFi credentials — starting AP mode\n");
+    printf("Network: Starting AP setup mode\n");
     lcd_display_set_status("AP Setup Mode");
     g_ap_mode = true;
 
-    // Start AP with open network
-    cyw43_arch_enable_ap_mode("SprinklerSetup", NULL, CYW43_AUTH_OPEN);
-    printf("Network: AP 'SprinklerSetup' started (open)\n");
+    // Start the setup AP (WPA2)
+    cyw43_arch_enable_ap_mode(AP_SSID, AP_PASSWORD, CYW43_AUTH_WPA2_AES_PSK);
+    printf("Network: AP '%s' started (password '%s')\n", AP_SSID, AP_PASSWORD);
 
     // Set static IP on the AP interface
     struct netif *n = &cyw43_state.netif[CYW43_ITF_AP];
@@ -852,6 +1162,7 @@ bool network_init(void) {
     // Check flash for WiFi credentials
     const char *ssid = config_get_ssid();
     if (ssid[0] == '\0') {
+        printf("Network: No WiFi credentials saved\n");
         g_ap_fallback = false;
         return network_init_ap();
     }
@@ -864,11 +1175,10 @@ bool network_init(void) {
     cyw43_arch_enable_sta_mode();
 
     // Connect to WiFi — fall back to AP setup mode on failure
-    if (cyw43_arch_wifi_connect_timeout_ms(ssid, password,
-                                           CYW43_AUTH_WPA2_AES_PSK, 30000)) {
+    if (!wifi_connect_boot(ssid, password)) {
         printf("Network: Failed to connect to WiFi, falling back to AP setup mode\n");
         printf("Network: Will reboot and retry '%s' in %lu minutes\n",
-               ssid, (unsigned long)(AP_FALLBACK_RETRY_MS / 60000));
+               ssid, (unsigned long)(net_reboot_delay_ms(AP_FALLBACK_BASE_MS) / 60000));
         g_ap_fallback = true;
         lcd_display_set_status("WiFi Failed");
         cyw43_arch_deinit();
@@ -880,11 +1190,7 @@ bool network_init(void) {
     }
 
     printf("Network: Connected!\n");
-    wifi_disable_power_save();
-    sleep_ms(1000);
-
-    // Get IP address
-    wifi_update_ip();
+    wifi_link_came_up();
     printf("Network: IP address %s\n", ip4_addr);
     lcd_display_set_ip(ip4_addr);
 
@@ -910,6 +1216,7 @@ bool network_init(void) {
     // Initialize mDNS responder (sprinkler.local)
     mdns_resp_init();
     mdns_resp_add_netif(netif_default, "sprinkler");
+    g_mdns_started = true;
     printf("Network: mDNS responder started (sprinkler.local)\n");
 
     printf("Network: Initialization complete\n");
@@ -922,18 +1229,22 @@ void network_poll(void) {
     uint32_t now_ms = to_ms_since_boot(get_absolute_time());
 
     // AP fallback: we have saved credentials but couldn't join at boot (for
-    // example the router was still booting after a power cut). Previously the
-    // unit stayed in AP mode forever and never watered on schedule. Now we
-    // reboot periodically to retry the saved network, as long as nothing is
-    // watering and the user hasn't just entered new credentials (they'll use
-    // the Reboot button in that case).
+    // example the router was still booting after a power cut). Reboot later
+    // to retry the saved network, backing off each time, unless the user has
+    // just entered new credentials (they'll use the Reboot button then).
     if (g_ap_mode) {
         if (g_ap_fallback && !g_wifi_creds_changed &&
-            (now_ms - g_ap_start_ms) >= AP_FALLBACK_RETRY_MS &&
-            zones_get_active() == 0) {
-            printf("Network: AP fallback timeout, rebooting to retry WiFi '%s'\n",
-                   config_get_ssid());
-            g_reboot_pending = true;
+            (now_ms - g_ap_start_ms) >= net_reboot_delay_ms(AP_FALLBACK_BASE_MS)) {
+            if (scheduler_run_expected_within(REBOOT_GUARD_MINUTES)) {
+                if (!g_reboot_deferred_logged) {
+                    printf("Network: AP retry reboot deferred (watering running or due soon)\n");
+                    g_reboot_deferred_logged = true;
+                }
+            } else {
+                printf("Network: AP fallback timeout, rebooting to retry WiFi '%s'\n",
+                       config_get_ssid());
+                request_reboot(REBOOT_AP_RETRY);
+            }
         }
         return;
     }
@@ -942,10 +1253,13 @@ void network_poll(void) {
         int status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
         if (status == CYW43_LINK_UP) {
             g_wifi_state = WIFI_STATE_IDLE;
-            g_wifi_down_since_ms = 0;
-            wifi_disable_power_save();
-            wifi_update_ip();
+            g_wifi_reconnects++;
+            wifi_link_came_up();
             printf("Network: WiFi reconnected! IP address %s\n", ip4_addr);
+            if (g_mdns_started && netif_default) {
+                // Re-announce sprinkler.local with the (possibly new) address
+                mdns_resp_netif_settings_changed(netif_default);
+            }
             lcd_display_set_ip(ip4_addr);
             lcd_display_startup_complete();
         } else if (status == CYW43_LINK_FAIL || status == CYW43_LINK_NONET ||
@@ -962,6 +1276,8 @@ void network_poll(void) {
         } else {
             if (g_wifi_down_since_ms == 0) {
                 g_wifi_down_since_ms = now_ms ? now_ms : 1;
+                g_wifi_disconnects++;
+                g_link_up_since_ms = 0;
             }
             printf("Network: WiFi disconnected, attempting reconnection\n");
             wifi_start_reconnect(now_ms);
@@ -970,14 +1286,21 @@ void network_poll(void) {
 
     // Self-heal: if WiFi has been down for a long time despite reconnect
     // attempts, the WiFi chip/driver may be wedged (more likely when the box
-    // is very hot). A clean reboot fully resets it. Never reboot mid-watering;
-    // the schedule runs from the RTC clock regardless of WiFi.
+    // is very hot). A clean reboot fully resets it. The wait doubles after
+    // each such reboot (up to 4 h), and it never reboots while watering or
+    // shortly before a run; schedules keep running from the RTC meanwhile.
     if (g_wifi_down_since_ms != 0 &&
-        (now_ms - g_wifi_down_since_ms) >= WIFI_SELF_HEAL_REBOOT_MS &&
-        zones_get_active() == 0) {
-        printf("Network: WiFi down for %lu s, rebooting to recover\n",
-               (unsigned long)((now_ms - g_wifi_down_since_ms) / 1000));
-        g_reboot_pending = true;
+        (now_ms - g_wifi_down_since_ms) >= net_reboot_delay_ms(WIFI_SELF_HEAL_BASE_MS)) {
+        if (scheduler_run_expected_within(REBOOT_GUARD_MINUTES)) {
+            if (!g_reboot_deferred_logged) {
+                printf("Network: self-heal reboot deferred (watering running or due soon)\n");
+                g_reboot_deferred_logged = true;
+            }
+        } else {
+            printf("Network: WiFi down for %lu s, rebooting to recover\n",
+                   (unsigned long)((now_ms - g_wifi_down_since_ms) / 1000));
+            request_reboot(REBOOT_WIFI_SELF_HEAL);
+        }
     }
 }
 
@@ -986,11 +1309,15 @@ bool network_is_ap_mode(void) {
     return g_ap_mode;
 }
 
-// Returns true if a reboot has been requested (stops watchdog feeding)
+// Returns true if a reboot has been requested
 bool network_reboot_pending(void) {
     return g_reboot_pending;
 }
 
+reboot_reason_t network_reboot_reason(void) {
+    return g_reboot_reason;
+}
+
 void network_request_reboot(void) {
-    g_reboot_pending = true;
+    request_reboot(REBOOT_WEB_UI);
 }

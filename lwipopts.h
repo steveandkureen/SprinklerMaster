@@ -10,12 +10,18 @@
 #define LWIP_NETCONN 0
 
 // Memory settings
+// The board has ~400 KB of RAM to spare, so give lwIP plenty: each web
+// request for an SSI page reserves a ~4 KB insert buffer from this heap, the
+// dashboard loads several at once, and a second open browser used to be
+// enough to run out (pages then fail to load until connections time out).
 #define MEM_LIBC_MALLOC 0
 #define MEM_ALIGNMENT 4
-#define MEM_SIZE 32768
-#define MEMP_NUM_TCP_SEG 32
+#define MEM_SIZE (96 * 1024)
+#define MEMP_NUM_TCP_PCB 12
+#define MEMP_NUM_TCP_SEG 64
+#define MEMP_NUM_PBUF 32
 #define MEMP_NUM_ARP_QUEUE 10
-#define PBUF_POOL_SIZE 24
+#define PBUF_POOL_SIZE 32
 #define MEMP_NUM_SYS_TIMEOUT 24  // headroom for mDNS + SNTP + DHCP + httpd timers
 #define MEMP_NUM_UDP_PCB 8       // DHCP, DNS, SNTP, mDNS, DHCP server (default 4 is at the limit)
 
@@ -55,17 +61,17 @@
 // NO_SYS mode does not require thread settings
 #define LWIP_TIMEVAL_PRIVATE 0
 
-// Stats settings
-#define MEM_STATS 0
+// Stats settings (heap/pool counters are reported by /api/diag)
+#define LWIP_STATS 1
+#define MEM_STATS 1
+#define MEMP_STATS 1
 #define SYS_STATS 0
-#define MEMP_STATS 0
 #define LINK_STATS 0
+#define LWIP_STATS_DISPLAY 0
 
 // Debug settings (disabled for release)
 #ifndef NDEBUG
 #define LWIP_DEBUG 1
-#define LWIP_STATS 1
-#define LWIP_STATS_DISPLAY 1
 #endif
 
 #define ETHARP_DEBUG LWIP_DBG_OFF
